@@ -80,6 +80,10 @@ pub struct Source {
     pub url: String,
     #[serde(default)]
     pub sha256: String,
+    /// An OpenPGP signature of the file, and the public key it has to be made with: a file
+    /// next to the manifest.
+    pub signature: Option<String>,
+    pub signed_by: Option<String>,
     /// Instead of url: a repository, built from the tip of a branch.
     pub git: Option<String>,
     pub branch: Option<String>,
@@ -436,6 +440,7 @@ impl Manifest {
         if let Some(git) = &m.source.git {
             check(git.starts_with("https://"), "source.git must be an https URL".into());
             check(m.version.is_empty(), "leave out version: git sources get theirs from the history".into());
+            check(m.source.signature.is_none(), "source.signature is only for downloads".into());
             check(m.source.url.is_empty() && m.source.sha256.is_empty(), "source has either git or url and sha256".into());
             check(m.source.branch.as_deref().is_none_or(|b| BRANCH.is_match(b)), "bad branch name".into());
             check(m.source.commit.as_deref().is_none_or(|c| COMMIT.is_match(c)), "source.commit must be a full commit id".into());
@@ -443,6 +448,12 @@ impl Manifest {
             check(VERSION.is_match(&m.version), format!("bad version {:?}", m.version));
             check(m.source.url.starts_with("https://"), "source.url must be an https URL".into());
             check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
+            let s = &m.source;
+            check(s.signature.is_some() == s.signed_by.is_some(), "source needs both signature and signed_by".into());
+            check(
+                s.signature.as_deref().is_none_or(|u| u.starts_with("https://")),
+                "source.signature must be an https URL".into(),
+            );
             let git_only = m.source.branch.is_some() || m.source.commit.is_some() || m.source.nightly;
             check(!git_only, "branch, commit and nightly are only for git sources".into());
         }
@@ -583,6 +594,9 @@ impl Manifest {
             if !scopes.contains(&scope.as_str()) {
                 errors.push(format!("{}: unknown distro or target {scope:?}", p.name));
             }
+        }
+        if let Some(key) = self.source.signed_by.as_ref().filter(|k| !files.contains_key(*k)) {
+            errors.push(format!("the file {key} does not exist"));
         }
         for (name, only) in patches.chain(self.files.iter().map(|f| (&f.from, &f.only))) {
             if !files.contains_key(name) {

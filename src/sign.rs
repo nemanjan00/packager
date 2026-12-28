@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, Deserializable, DetachedSignature, EncryptionCaps, KeyType, SecretKeyParamsBuilder,
-    SignedSecretKey,
+    SignedPublicKey, SignedSecretKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::ser::Serialize;
@@ -90,4 +90,50 @@ fn generate() -> Result<String> {
         .build();
     let Ok(params) = params else { bail!("key parameters were rejected") };
     Ok(params.generate(OsRng)?.to_armored_string(ArmorOptions::default())?)
+}
+
+/// Checks a detached signature, armored or not, against the keys in a file.
+pub fn verify(keys: &[u8], signature: &[u8], content: &[u8]) -> Result<()> {
+    let armored = |b: &[u8]| b.trim_ascii_start().starts_with(b"-----BEGIN");
+    let keys: Vec<SignedPublicKey> = if armored(keys) {
+        SignedPublicKey::from_armor_many(keys)?.0.collect::<Result<_, _>>()?
+    } else {
+        SignedPublicKey::from_bytes_many(keys)?.collect::<Result<_, _>>()?
+    };
+    let signatures: Vec<DetachedSignature> = if armored(signature) {
+        DetachedSignature::from_armor_many(signature)?.0.collect::<Result<_, _>>()?
+    } else {
+        DetachedSignature::from_bytes_many(signature)?.collect::<Result<_, _>>()?
+    };
+    let made_by = |s: &DetachedSignature, k: &SignedPublicKey| {
+        s.verify(&k.primary_key, content).is_ok() || k.public_subkeys.iter().any(|sub| s.verify(&sub.key, content).is_ok())
+    };
+    // A subkey only counts if its key vouches for it.
+    let good = keys.iter().filter(|k| k.verify_bindings().is_ok());
+    if !good.into_iter().any(|k| signatures.iter().any(|s| made_by(s, k))) {
+        bail!("the source is not signed by the expected key");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signatures_are_checked() {
+        let make = || {
+            let mut p = SecretKeyParamsBuilder::default();
+            p.key_type(KeyType::Ed25519Legacy).can_sign(true).can_certify(true).can_encrypt(EncryptionCaps::None);
+            let key = p.primary_user_id("t <t@localhost>".into()).build().unwrap().generate(OsRng).unwrap();
+            Signer::parse(&key.to_armored_string(ArmorOptions::default()).unwrap()).unwrap()
+        };
+        let (a, b) = (make(), make());
+        for mode in [SignMode::Armor, SignMode::Binary] {
+            let s = a.sign(mode, b"source").unwrap();
+            verify(a.public.as_bytes(), &s, b"source").unwrap();
+            assert!(verify(a.public.as_bytes(), &s, b"changed").is_err());
+            assert!(verify(b.public.as_bytes(), &s, b"source").is_err());
+        }
+    }
 }

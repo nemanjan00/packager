@@ -7,11 +7,14 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Url, redirect};
 
-use crate::manifest::Source;
+use crate::manifest::{Files, Source};
+use crate::sign::verify;
 use crate::util::{sha256, write_file};
 use crate::vcs;
 
@@ -128,6 +131,21 @@ pub async fn source(cache: &Path, s: &Source, commit: Option<&str>) -> Result<Fe
         return Ok(Fetched { path: c.tarball, git: Some((c.commit, c.version)) });
     }
     Ok(Fetched { path: pinned(cache, s).await?, git: None })
+}
+
+/// Checks the signature a recipe asks for.
+pub async fn check_signature(cache: &Path, s: &Source, file: &Path, files: &Files) -> Result<()> {
+    let (Some(url), Some(key)) = (&s.signature, &s.signed_by) else { return Ok(()) };
+    let key = STANDARD.decode(files.get(key).with_context(|| format!("the file {key} does not exist"))?)?;
+    let kept = cache.join("signatures").join(sha256(format!("{url} {}", s.sha256).as_bytes()));
+    let signature = match std::fs::read(&kept) {
+        Ok(b) => b,
+        Err(_) => get(url, 1 << 20).await.context("signature")?,
+    };
+    let content = std::fs::read(file)?;
+    let checked = signature.clone();
+    tokio::task::spawn_blocking(move || verify(&key, &checked, &content)).await??;
+    write_file(&kept, &signature, 0o644)
 }
 
 /// Downloads a file once and refuses any content but the pinned one.

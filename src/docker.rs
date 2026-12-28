@@ -63,12 +63,24 @@ pub struct Docker {
     pub log: Log,
     pub cancel: CancellationToken,
     pub cpus: usize,
+    /// Memory limit in MiB.
+    pub memory: u64,
+}
+
+/// The memory of this machine in MiB, divided between things that run at the same time.
+pub fn memory_share(parallel: usize) -> u64 {
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = info.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+    (total.unwrap_or(8 << 20) / 1024 / parallel.max(1) as u64).max(2048)
 }
 
 /// A throwaway container.
 #[derive(Default)]
 pub struct Run<'a> {
     pub image: &'a str,
+    /// Runs first, with a network. Everything after it then runs without one. It must not
+    /// run anything that comes from a package.
+    pub download: Option<&'a str>,
     pub script: &'a str,
     pub opts: Vec<String>,
     /// Host path, container path.
@@ -81,7 +93,7 @@ pub struct Run<'a> {
 
 impl Docker {
     pub fn quiet(cancel: &CancellationToken) -> Self {
-        Self { log: Log::default(), cancel: cancel.clone(), cpus: 2 }
+        Self { log: Log::default(), cancel: cancel.clone(), cpus: 2, memory: 4096 }
     }
 
     /// Runs one docker command and returns its stdout. Both streams go to the log in order
@@ -139,6 +151,34 @@ impl Docker {
     }
 
     pub async fn run(&self, t: &Target, r: Run<'_>) -> Result<String> {
+        let Some(download) = r.download else { return self.run_once(t, r).await };
+        // The container is kept as an image, because a script cannot be trusted to go offline.
+        let tag = format!("packager/downloaded:{}", random_id(8));
+        let first = Run { image: r.image, script: download, copy_in: r.copy_in, args: r.args.clone(), ..Default::default() };
+        let result = async {
+            let name = format!("packager-{}", random_id(8));
+            let done = async {
+                self.run_named(&name, t, first).await?;
+                let label = format!("LABEL {LABEL}");
+                self.cmd(&["commit", "--change", &label, &name, &tag].map(String::from), b"", false).await
+            };
+            let done = done.await;
+            Command::new("docker").args(["rm", "-f", "-v", &name]).output().await?;
+            done?;
+            let mut opts = r.opts;
+            opts.extend(["--network".into(), "none".into()]);
+            self.run_once(
+                t,
+                Run { image: &tag, download: None, script: r.script, opts, copy_in: vec![], copy_out: r.copy_out, args: r.args },
+            )
+            .await
+        };
+        let result = result.await;
+        Command::new("docker").args(["rmi", "-f", &tag]).output().await?;
+        result
+    }
+
+    async fn run_once(&self, t: &Target, r: Run<'_>) -> Result<String> {
         let name = format!("packager-{}", random_id(8));
         let result = self.run_named(&name, t, r).await;
         // Also after cancelling: killing the docker CLI leaves the container running.
@@ -150,6 +190,9 @@ impl Docker {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let mut create = s(&["create", "--name", name, "--label", LABEL, "--platform"]);
         create.extend([t.platform(), "--cpus".into(), self.cpus.to_string()]);
+        // Without swap on top. One build must not take the machine down.
+        let memory = format!("{}m", self.memory);
+        create.extend(s(&["--memory", &memory, "--memory-swap", &memory, "--pids-limit", "4096"]));
         create.extend(r.opts);
         create.push(r.image.into());
         if t.is_32bit() {

@@ -1,0 +1,40 @@
+# Tries to get out: every place where code from a package runs has to be without a network.
+#   packager build test/recipes/sandbox/package.yaml
+name: sandbox
+version: "1.0"
+release: 1
+summary: Checks that packages are built and tested without a network
+license: MIT
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz
+  sha256: 71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af
+license_files: [COPYING]
+build:
+  system: script
+  script: |
+    cat > online <<'EOF'
+    #!/bin/bash
+    # Says which way out it found: an interface besides lo, or a connection.
+    ls /sys/class/net | grep -vx -e lo -e tunl0 -e ip6tnl0 -e sit0 -e gre0 -e gretap0 -e erspan0 -e ip_vti0 -e ip6_vti0 -e ip6gre0
+    for a in 1.1.1.1/443 172.17.0.1/22 172.17.0.1/80; do
+      if timeout 3 bash -c "exec 3<>/dev/tcp/$a" 2> /dev/null; then echo "$a"; fi
+    done
+    exit 0
+    EOF
+    test -z "$(bash online)"
+    test "$(id -u)" != 0
+    install -Dm755 online "$DESTDIR/usr/bin/sandbox-online"
+scripts:
+  post_install: |
+    sandbox-online > /var/tmp/online-while-installing
+runtime:
+  requires:
+    # Has to be downloaded before the network goes away.
+    - {needs: cmd(bc), for: the test}
+test:
+  - test "$(echo 6*7 | bc)" = 42
+  - test -e /var/tmp/online-while-installing && test ! -s /var/tmp/online-while-installing
+  - test -z "$(sandbox-online)"
+  - test "$(cat /sys/fs/cgroup/memory.max)" != max
+  - test "$(cat /sys/fs/cgroup/pids.max)" = 4096

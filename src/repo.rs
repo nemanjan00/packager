@@ -141,6 +141,22 @@ impl Repo {
         self.save(&state)
     }
 
+    /// Signs metadata again before it gets old. apt refuses it after two weeks, so that
+    /// nobody can keep serving users an outdated repository.
+    pub async fn refresh(&self) -> Result<()> {
+        let _one_at_a_time = self.publishing.lock().await;
+        for (release, list) in self.list().into_iter().filter(|(_, l)| !l.is_empty()) {
+            let made = std::fs::read_link(self.live().join(&release)).ok();
+            let made = made.as_deref().and_then(|p| p.file_name()?.to_str()?.split_once('@')?.1.get(..8).map(String::from));
+            let limit = (Utc::now() - chrono::Duration::days(3)).format("%Y%m%d").to_string();
+            if made.is_none_or(|m| m < limit) && self.targets.iter().any(|t| t.release == release) {
+                let tree = self.tree(&release, &list, &BTreeMap::new()).await.with_context(|| format!("index {release}"))?;
+                self.swap(&release, &tree)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn tree(&self, release: &str, list: &[Published], files: &BTreeMap<(String, String), PathBuf>) -> Result<PathBuf> {
         let targets: Vec<&Target> = self.targets.iter().filter(|t| t.release == release).collect();
         let t = prefer_native(targets.iter().copied()).context("release without targets")?;

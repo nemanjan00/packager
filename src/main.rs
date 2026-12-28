@@ -81,6 +81,9 @@ struct ServeArgs {
     /// Targets built at the same time [default: a quarter of the CPUs, at most 8]
     #[arg(long, env = "PACKAGER_PARALLEL")]
     parallel: Option<usize>,
+    /// Memory limit of one build in GiB [default: the machine's memory divided by --parallel]
+    #[arg(long, env = "PACKAGER_MEMORY")]
+    memory: Option<u64>,
     /// Hours between checks of the published packages, 0 for never
     #[arg(long, default_value_t = 24, env = "PACKAGER_CHECK_HOURS")]
     check_hours: u64,
@@ -91,6 +94,9 @@ struct ServeArgs {
     /// broken ones unattended, which some LLM plans do not allow
     #[arg(long, env = "PACKAGER_AUTO_UPDATE")]
     auto_update: bool,
+    /// Days to wait before an automatic update, so that a hijacked release can be noticed
+    #[arg(long, default_value_t = 3, env = "PACKAGER_UPDATE_DELAY_DAYS")]
+    update_delay_days: u32,
     /// Maintainer that imported packages get
     #[arg(long, default_value = "Packager Prototype <packager@localhost>", env = "PACKAGER_MAINTAINER")]
     maintainer: String,
@@ -141,6 +147,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     targets.retain(|t| t.takes(&manifest));
     let work = PathBuf::from(".packager");
     let source = fetch::source(&work, &manifest.source, None).await?;
+    fetch::check_signature(&work, &manifest.source, &source.path, &files).await?;
     let manifest = match &source.git {
         Some((_, version)) => Arc::new(manifest::Manifest::clone(&manifest).with_version(version)),
         None => manifest,
@@ -171,6 +178,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
                 log: docker::Log::create(&logs.join(format!("{id}.log")))?,
                 cancel: cancel.clone(),
                 cpus: (cores() / targets.len()).max(1),
+                memory: docker::memory_share(targets.len()),
             },
             signer: None,
             on_stage: Box::new(move |s| println!("{id:<19} {s}")),
@@ -216,6 +224,7 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
     if parallel == 0 {
         bail!("--parallel must be at least 1");
     }
+    let memory = a.memory.map_or_else(|| docker::memory_share(parallel), |g| g.max(1) * 1024);
     let key = data.join("keys/private.asc");
     let signer = Arc::new(tokio::task::spawn_blocking(move || sign::Signer::load(&key)).await??);
     let token_file = data.join("token");
@@ -234,7 +243,7 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
     let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
     let known = Arc::new(known::Known::open(data.join("known-packages.json"))?);
     let builds =
-        builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), known, parallel)?;
+        builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), known, parallel, memory)?;
     let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
     let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm, a.maintainer)?;
     let app = Arc::new(server::App {
@@ -251,8 +260,17 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
         recheck: Default::default(),
     });
     tokio::spawn(maintain(app.clone(), a.check_hours));
+    let repo = app.repo.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = repo.refresh().await {
+                eprintln!("refresh: {e:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
     if a.check_hours > 0 {
-        tokio::spawn(watch_updates(app.clone(), a.check_hours, a.auto_update));
+        tokio::spawn(watch_updates(app.clone(), a.check_hours, a.auto_update.then_some(a.update_delay_days)));
     }
     let listener = tokio::net::TcpListener::bind(&a.listen).await.with_context(|| a.listen.clone())?;
     println!("packager on http://{}, signing key {}", a.listen, app.signer.fingerprint);
@@ -303,7 +321,7 @@ async fn maintain(app: Arc<server::App>, hours: u64) {
 }
 
 /// Looks for new upstream releases once per interval, counted across restarts.
-async fn watch_updates(app: Arc<server::App>, hours: u64, start: bool) {
+async fn watch_updates(app: Arc<server::App>, hours: u64, delay_days: Option<u32>) {
     let every = chrono::Duration::hours(hours as i64);
     loop {
         let due = app.updates.last_check().is_none_or(|t| chrono::Utc::now() - t >= every);
@@ -314,7 +332,7 @@ async fn watch_updates(app: Arc<server::App>, hours: u64, start: bool) {
             for name in app.store.names().unwrap_or_default() {
                 let m = app.store.manifest(&name).ok().flatten().and_then(|t| manifest::Manifest::parse(&t).ok());
                 let Some(m) = m else { continue };
-                if let Err(e) = follow(&app, &m, start).await {
+                if let Err(e) = follow(&app, &m, delay_days).await {
                     eprintln!("update {name}: {e:#}");
                 }
             }
@@ -325,8 +343,10 @@ async fn watch_updates(app: Arc<server::App>, hours: u64, start: bool) {
 
 /// Does what a recipe allows without a person: nightly builds of git sources, and updates
 /// where those are switched on. Everything is tried once per version.
-async fn follow(app: &Arc<server::App>, m: &manifest::Manifest, auto_update: bool) -> Result<()> {
-    let head = app.updates.get(&m.name).and_then(|f| f.latest);
+async fn follow(app: &Arc<server::App>, m: &manifest::Manifest, delay_days: Option<u32>) -> Result<()> {
+    let head = app.updates.get(&m.name);
+    let known_since = head.as_ref().map(|f| f.first_seen);
+    let head = head.and_then(|f| f.latest);
     if m.source.nightly
         && let Some(head) = head
     {
@@ -348,7 +368,10 @@ async fn follow(app: &Arc<server::App>, m: &manifest::Manifest, auto_update: boo
         }
         return Ok(());
     }
-    if let Some(to) = app.newer(m).filter(|_| auto_update) {
+    if let Some(to) = app.newer(m)
+        && let (Some(days), Some(since)) = (delay_days, known_since)
+        && chrono::Utc::now() - since >= chrono::Duration::days(days.into())
+    {
         let goal = format!(" to {}", to.label());
         let tried = app.harness.list().iter().any(|s| s.kind == "update" && s.package == m.name && s.goal.ends_with(&goal));
         if !tried {

@@ -23,6 +23,9 @@ pub struct Found {
     pub url: Option<String>,
     pub error: Option<String>,
     pub checked_at: DateTime<Utc>,
+    /// When this service first saw that version. Upstream cannot backdate it.
+    #[serde(default)]
+    pub first_seen: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +78,8 @@ impl Updates {
             Err(e) => f.error = Some(format!("{e:#}")),
         }
         let mut all = lock(&self.found);
+        let same = all.get(&m.name).filter(|old| old.latest == f.latest && old.first_seen != DateTime::<Utc>::default());
+        f.first_seen = same.map_or(f.checked_at, |old| old.first_seen);
         all.insert(m.name.clone(), f);
         write_file(&self.file, &serde_json::to_vec_pretty(&*all)?, 0o644)
     }
@@ -190,7 +195,13 @@ pub fn bump(text: &str, m: &Manifest, version: &str, url: &str, sha256: &str) ->
     });
     let out = lines.collect::<Vec<_>>().join("\n") + "\n";
     let new = Manifest::parse(&out).context("the recipe could not be moved to the new version")?;
-    if new.version != version || new.source.url != url || new.source.sha256 != sha256 || new.release != 1 {
+    let signed = |s: &Option<String>| s.as_ref().map(|s| s.replace(&m.version, version));
+    if new.source.signature != signed(&m.source.signature)
+        || new.version != version
+        || new.source.url != url
+        || new.source.sha256 != sha256
+        || new.release != 1
+    {
         bail!("the recipe could not be moved to {version} automatically; edit it by hand");
     }
     Ok(out)

@@ -160,6 +160,13 @@ pub struct Session {
     pub base_files: Files,
     #[serde(default)]
     pub original_files: Files,
+    /// What a person has accepted: the start, the plain version bump, or a draft they applied.
+    #[serde(default)]
+    pub reviewed_manifest: String,
+    #[serde(default)]
+    pub reviewed_overrides: String,
+    #[serde(default)]
+    pub reviewed_files: Files,
     pub builds: Vec<String>,
     pub summary: String,
     pub needs_human: String,
@@ -185,6 +192,28 @@ impl Session {
         Recipe { manifest: self.base_manifest.clone(), overrides: self.base_overrides.clone(), files: self.base_files.clone() }
     }
 
+    /// Changes the agent may not save by itself, because what it saves here would reach
+    /// users before a person has seen it.
+    pub fn held(&self) -> Vec<String> {
+        let reviewed = if self.reviewed_manifest.is_empty() {
+            self.original()
+        } else {
+            Recipe {
+                manifest: self.reviewed_manifest.clone(),
+                overrides: self.reviewed_overrides.clone(),
+                files: self.reviewed_files.clone(),
+            }
+        };
+        let nightly = |m: &str| Manifest::parse(m).is_ok_and(|m| m.source.nightly);
+        if self.publish || nightly(&reviewed.manifest) {
+            risks(&reviewed, &self.draft())
+        } else if nightly(&self.manifest) {
+            vec![NIGHTLY.into()]
+        } else {
+            vec![]
+        }
+    }
+
     pub fn original(&self) -> Recipe {
         Recipe {
             manifest: self.original_manifest.clone(),
@@ -204,7 +233,9 @@ pub struct Harness {
     running: Mutex<HashMap<String, CancellationToken>>,
 }
 
-const PROMPT: &str = r#"You maintain recipes for a tool that builds deb, rpm and Arch packages for many distro releases and CPU architectures from one YAML manifest. You work on a draft, and save it once it is proven. A person reviews what you did before packages are published.
+const NIGHTLY: &str = "Every new commit would be published without a person looking at it";
+
+const PROMPT: &str = r#"You maintain recipes for a tool that builds deb, rpm and Arch packages for many distro releases and CPU architectures from one YAML manifest. You work on a draft, and save it once it is proven. Changes that would be published without another look need a person: save then says so, and you call finish and explain them in needs_human.
 
 How a build works, per target (for example debian-13-amd64):
 1. toolchain: official distro image plus compilers
@@ -217,9 +248,10 @@ Then linked libraries and file lists are compared between targets; any differenc
 
 Manifest fields:
   name, version (quote it if it looks like a number), release (integer), summary (one line), description, section, homepage, license, maintainer
-  source: {url, sha256}, or for packages that follow development {git: https URL, branch, commit, nightly: true}. Leave out version for git: it comes from the last tag, like 1.2.r45.gabc1234
+  source: {url, sha256}, or for packages that follow development {git: https URL, branch, commit}. nightly: true there publishes every new commit without a person, so only a person may add it. Leave out version for git: it comes from the last tag, like 1.2.r45.gabc1234
   bundle: {command: program} also makes an AppImage, on the targets called appimage. Only for programs, not for libraries or services. Libraries the program loads with dlopen are put in if they are listed as recommended. Programs that need files at fixed paths such as /usr/share/x do not work in one
   instead_of: [names] of packages this one provides and conflicts with, like [htop] for htop-git
+    If upstream signs releases: signature: URL of the detached OpenPGP signature, signed_by: name of the public key file, kept next to the manifest
   update: {url, pattern} finds new versions of sources that are not on GitHub: a page and a regular expression with one group. {ignore: true} turns it off
   license_files, docs: paths inside the source tree
   patches: list of file names, applied with patch -p1 before the build; {file: name, only: [scopes]} limits one to some distros
@@ -498,15 +530,18 @@ impl Harness {
             model: self.llm.model.clone(),
             created: now,
             tokens: 0,
-            manifest: draft.manifest,
-            overrides: draft.overrides,
-            files: draft.files,
+            manifest: draft.manifest.clone(),
+            overrides: draft.overrides.clone(),
+            files: draft.files.clone(),
             original_manifest: base.manifest.clone(),
             original_overrides: base.overrides.clone(),
             original_files: base.files.clone(),
             base_manifest: base.manifest,
             base_overrides: base.overrides,
             base_files: base.files,
+            reviewed_manifest: draft.manifest.clone(),
+            reviewed_overrides: draft.overrides.clone(),
+            reviewed_files: draft.files.clone(),
             builds: vec![],
             summary: String::new(),
             needs_human: String::new(),
@@ -535,6 +570,9 @@ impl Harness {
                 let sum = sha256(&source);
                 write_file(&fetch::source_path(&self.builds.cache, &sum), &source, 0o644)?;
                 let manifest = updates::bump(&base.manifest, &m, version, url, &sum)?;
+                let bumped = Manifest::parse(&manifest)?.source;
+                let file = fetch::source_path(&self.builds.cache, &sum);
+                fetch::check_signature(&self.builds.cache, &bumped, &file, &base.files).await?;
                 (Recipe { manifest, ..base.clone() }, format!("Update from {} to {version}", m.version))
             }
             // The recipe follows the branch by itself; what needs proving is that it still builds.
@@ -565,7 +603,7 @@ impl Harness {
                 }),
                 Err(e) => this.edit(&id, |s| s.status = Phase::Review).and_then(|()| {
                     let ask = format!(
-                        "Package: {}\nThe draft moves it from {previous} to a new upstream version, and that broke:\n{e:#}\n\nRepair the draft for the new version. Find out what changed upstream: read its changelog and build files with the source tools. Keep the version. If a feature or option was removed upstream, say so in the summary. If upstream added optional features, mention them but do not enable them. Then test on all targets of the native architecture and save.",
+                        "Package: {}\nThe draft moves it from {previous} to a new upstream version, and that broke:\n{e:#}\n\nRepair the draft for the new version. Find out what changed upstream: read its changelog and build files with the source tools. Keep the version. If a feature or option was removed upstream, say so in the summary. If upstream added optional features, mention them but do not enable them. Then test on all targets of the native architecture and save. If save says a person has to approve it, call finish.",
                         this.get(&id).map(|s| s.package).unwrap_or_default()
                     );
                     this.say(&id, &ask).map(drop)
@@ -651,6 +689,9 @@ impl Harness {
                 close_open_calls(&mut s.messages);
                 let clean = s.draft() == s.base();
                 s.status = if s.saved && clean { Phase::Applied } else { Phase::Review };
+                if s.status == Phase::Review && s.needs_human.is_empty() && !s.held().is_empty() {
+                    s.needs_human = "Look at the changes. Applying them also publishes the package if it passes.".into();
+                }
             });
             if let Err(e) = end {
                 eprintln!("session {id}: {e:#}");
@@ -946,6 +987,13 @@ impl Harness {
         if !missing.is_empty() {
             bail!("this exact draft has not passed a build on: {}", missing.join(", "));
         }
+        let held = s.held();
+        if !held.is_empty() {
+            bail!(
+                "a person has to approve this draft: {}. It passed, so do not change it any more: call finish, and explain these changes in needs_human",
+                held.join("; ")
+            );
+        }
         let message = commit_message(s, "tested and saved by the agent");
         self.store.apply(&s.package, &s.base(), &draft, &format!("Tuning agent ({})", s.model), &message)?;
         self.edit(&s.id, |s| {
@@ -1050,8 +1098,13 @@ impl Harness {
             let message = commit_message(s, "draft applied by a person");
             self.store.apply(&s.package, &s.base(), &s.draft(), &format!("Tuning agent ({})", s.model), &message)?;
             s.status = Phase::Applied;
+            s.saved = true;
+            (s.base_manifest, s.base_overrides, s.base_files) = (s.manifest.clone(), s.overrides.clone(), s.files.clone());
+            (s.reviewed_manifest, s.reviewed_overrides, s.reviewed_files) =
+                (s.manifest.clone(), s.overrides.clone(), s.files.clone());
             Ok(())
-        })?
+        })??;
+        self.publish_saved(id)
     }
 
     pub fn discard(&self, id: &str) -> Result<()> {
@@ -1121,10 +1174,16 @@ pub fn risks(base: &Recipe, draft: &Recipe) -> Vec<String> {
     };
     let Ok(old) = Manifest::parse(&base.manifest) else {
         out.push("New package: check the source URL, the build steps and the tests".into());
+        if new.source.nightly {
+            out.push(NIGHTLY.into());
+        }
         return out;
     };
     let changed = [
         (old.source != new.source, "The source URL or hash changed"),
+        (!old.source.nightly && new.source.nightly, NIGHTLY),
+        (old.update != new.update, "Where new versions are looked for changed"),
+        (old.instead_of != new.instead_of, "It replaces other packages than before"),
         (old.test != new.test, "The tests changed"),
         (old.compare != new.compare, "The comparison rules changed"),
         (old.build != new.build, "The build steps or configure flags changed"),
@@ -1224,6 +1283,35 @@ mod tests {
         let warned = |to: &str| super::risks(&with(shared), &with(to)).iter().any(|r| r.contains("overrides"));
         assert!(warned("{}\n") && warned("debian:\n  cmd(bison): other\n"));
         assert!(!warned("arch:\n  cmd(x): x\ndebian:\n  cmd(bison): bison\n"));
+    }
+
+    #[test]
+    fn nothing_risky_publishes_by_itself() {
+        let base = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
+        let bumped = base.replace("3.8a", "3.9a");
+        let session = |reviewed: &str, draft: &str, publish: bool| {
+            let mut s: Session = serde_json::from_value(json!({
+                "id": "", "package": "tmux", "kind": "", "goal": "", "status": "review", "model": "", "created": Utc::now(),
+                "tokens": 0, "overrides": "", "base_manifest": "", "base_overrides": "", "builds": [], "summary": "",
+                "needs_human": "", "events": [], "manifest": draft, "original_manifest": base, "reviewed_manifest": reviewed,
+            }))
+            .unwrap();
+            s.publish = publish;
+            s.held()
+        };
+        assert!(session(&bumped, &bumped, true).is_empty(), "the plain bump");
+        assert_eq!(session(&bumped, &bumped.replace(", --enable-sixel", ""), true).len(), 1);
+        assert!(session(&base, &base.replace(", --enable-sixel", ""), false).is_empty(), "a person publishes this one");
+        let nightly = |m: &str, more: &str| {
+            let start = m.find("version:").unwrap();
+            let (from, to) = (m.find("source:").unwrap(), m.find("license_files:").unwrap());
+            let version_end = start + m[start..].find('\n').unwrap() + 1;
+            format!("{}{}source: {{git: 'https://github.com/a/b'{more}}}\n{}", &m[..start], &m[version_end..from], &m[to..])
+        };
+        let (off, on) = (nightly(&base, ""), nightly(&base, ", nightly: true"));
+        assert_eq!(session(&off, &on, false), [NIGHTLY]);
+        assert!(session(&on, &on, false).is_empty());
+        assert_eq!(session(&on, &on.replace("grep -F", "grep"), false), ["The tests changed"]);
     }
 
     #[test]

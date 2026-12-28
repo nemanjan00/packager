@@ -118,6 +118,7 @@ pub struct Builds {
     running: Mutex<HashMap<String, Running>>,
     slots: Semaphore,
     cpus: usize,
+    memory: u64,
     /// Names of recipes that were just published, so packages that use them get checked.
     pub published: tokio::sync::broadcast::Sender<String>,
 }
@@ -130,6 +131,7 @@ struct Running {
 }
 
 impl Builds {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         dir: PathBuf,
         cache: PathBuf,
@@ -138,6 +140,7 @@ impl Builds {
         signer: Arc<Signer>,
         known: Arc<Known>,
         parallel: usize,
+        memory: u64,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let mut all = BTreeMap::new();
@@ -174,6 +177,7 @@ impl Builds {
             running: Default::default(),
             slots: Semaphore::new(parallel),
             cpus: (cores / parallel).max(1),
+            memory,
             published: tokio::sync::broadcast::channel(64).0,
         }))
     }
@@ -320,7 +324,7 @@ impl Builds {
         self.update(id, |b| b.status = Status::Running);
         let pinned = self.get(id).and_then(|b| b.source_commit);
         let source = tokio::select! {
-            r = fetch::source(&self.cache, &manifest.source, pinned.as_deref()) => r,
+            r = self.source(id, &manifest, pinned.as_deref()) => r,
             _ = cancel.cancelled() => Err(anyhow!("canceled")),
         };
         let source = match source {
@@ -420,7 +424,7 @@ impl Builds {
                 rebuild,
                 cache: self.cache.clone(),
                 dir: self.dir.join(id),
-                docker: Docker { log: log.clone(), cancel: cancel.clone(), cpus: self.cpus },
+                docker: Docker { log: log.clone(), cancel: cancel.clone(), cpus: self.cpus, memory: self.memory },
                 signer: Some(self.signer.clone()),
                 on_stage: Box::new(move |stage| this.update_target(&build, &target, |s| s.stage = stage.into())),
             };
@@ -604,8 +608,15 @@ impl Builds {
         Ok(())
     }
 
+    async fn source(&self, id: &str, m: &Manifest, commit: Option<&str>) -> Result<fetch::Fetched> {
+        let source = fetch::source(&self.cache, &m.source, commit).await?;
+        let files = self.get(id).map(|b| b.files).unwrap_or_default();
+        fetch::check_signature(&self.cache, &m.source, &source.path, &files).await?;
+        Ok(source)
+    }
+
     async fn retest(&self, t: &Target, b: &Build, packages: &[Published]) -> Result<()> {
-        let docker = Docker { cpus: self.cpus, ..Docker::quiet(&CancellationToken::new()) };
+        let docker = Docker { cpus: self.cpus, memory: self.memory, ..Docker::quiet(&CancellationToken::new()) };
         let (clean, _) = docker.toolchain(&self.cache, t).await?;
         let files: Vec<PathBuf> = packages.iter().map(|p| self.repo.live().join(&t.release).join(&p.file)).collect();
         let own = packages.iter().filter_map(|p| self.output(p)).flat_map(|o| o.own).collect();

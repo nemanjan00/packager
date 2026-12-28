@@ -25,7 +25,9 @@
 #            shlibs                           Debian's shlibs lines for public libraries
 #            scripts/{pre_install,post_install,post_upgrade,pre_remove,post_remove}
 #            hooks                            exists if the package needs any install script
-# test     installs the package files "$@" into a clean image
+# download fetches what the package files "$@" depend on into a clean image's cache, without
+#          installing them: it has a network, so it must not run anything of theirs
+# test     installs the package files "$@" there, without a network
 # index    writes repository metadata to /out for the packages in /repo;
 #          $ARCHES holds Debian names (amd64), $MACHINES uname names (x86_64)
 #
@@ -192,9 +194,13 @@ deb:
     fi
     chmod 755 DEBIAN
     dpkg-deb --root-owner-group --build . "/out/${NAME}_${VERSION}-${RELEASE}_$arch.deb"
+  download: |
+    # Docker's images throw downloads away after every install.
+    rm -f /etc/apt/apt.conf.d/docker-clean
+    apt-get update -qq && apt-get install -y --no-install-recommends --download-only "$@"
   test: |
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y --no-install-recommends "$@"
+    apt-get install -y --no-install-recommends "$@"
   rebuild: "+b{n}"
   repo_path: pool
   index: |
@@ -208,7 +214,7 @@ deb:
     cd /out/dists/stable
     apt-ftparchive -o APT::FTPArchive::Release::Origin=packager -o APT::FTPArchive::Release::Label=packager \
       -o APT::FTPArchive::Release::Suite=stable -o APT::FTPArchive::Release::Codename=stable \
-      -o APT::FTPArchive::Release::Components=main -o "APT::FTPArchive::Release::Architectures=$ARCHES" \
+      -o APT::FTPArchive::Release::ValidTime=1209600 -o APT::FTPArchive::Release::Components=main -o "APT::FTPArchive::Release::Architectures=$ARCHES" \
       release . > /tmp/Release
     mv /tmp/Release Release
   sign:
@@ -310,8 +316,10 @@ rpm:
         }' /tmp/owners -
     } > /tmp/x.spec
     rpmbuild -bb --target "$MACHINE" --define '_topdir /tmp/rpm' --define '_rpmdir /out' --define '_rpmfilename %{name}-%{version}-%{release}.%{arch}.rpm' /tmp/x.spec
+  download: |
+    dnf install -y --setopt=install_weak_deps=False --setopt=keepcache=True --downloadonly "$@"
   test: |
-    dnf install -y --setopt=install_weak_deps=False "$@"
+    dnf install -y --setopt=install_weak_deps=False --setopt=keepcache=True --cacheonly "$@"
   rebuild: ".{n}"
   repo_path: "{machine}"
   index: |
@@ -433,8 +441,10 @@ pacman:
     export LC_ALL=C
     bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' "${special[@]}" *
     bsdtar -cf - "${special[@]}" .MTREE * | zstd -q -T0 -12 -o "/out/$NAME-$VERSION-$RELEASE-$MACHINE.pkg.tar.zst"
+  download: |
+    pacman -Syu --noconfirm && pacman -Uw --noconfirm "$@"
   test: |
-    pacman -Syu --noconfirm && pacman -U --noconfirm "$@"
+    pacman -U --noconfirm "$@"
   repo_path: "{machine}"
   index: |
     shopt -s nullglob
@@ -580,9 +590,10 @@ appimage:
     chmod 755 $app/AppRun
     mksquashfs $app /tmp/app.squashfs -root-owned -noappend -no-progress -comp zstd -quiet
     cat /opt/runtime /tmp/app.squashfs > "/out/$NAME-$VERSION-$RELEASE-$MACHINE.AppImage"
-  test: |
+  download: |
     # The one library that every desktop has and minimal images do not.
-    apt-get update -qq && apt-get install -y --no-install-recommends libstdc++6
+    if ! dpkg -s libstdc++6 > /dev/null 2>&1; then apt-get update -qq && apt-get install -y --no-install-recommends libstdc++6; fi
+  test: |
     export APPIMAGE_EXTRACT_AND_RUN=1 # containers have no FUSE
     for f; do
       chmod 755 "$f"

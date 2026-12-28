@@ -299,7 +299,7 @@ impl Job {
                 files.push((format!("own/{name}"), p.file.clone()));
             }
             let script = self.dir.join("stage").join(format!("{}.install", t.id));
-            write_file(&script, t.builder.test.as_bytes(), 0o644)?;
+            write_file(&script, format!("{}\n{}", t.builder.download, t.builder.test).as_bytes(), 0o644)?;
             files.push(("own/install.sh".into(), script));
             let list: Vec<String> = files.iter().filter(|(n, _)| !n.ends_with(".sh")).map(|(n, _)| format!("/{n}")).collect();
             let dockerfile =
@@ -615,6 +615,7 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
                 &self.target,
                 Run {
                     image,
+                    download: None,
                     script: &script,
                     opts,
                     copy_in: vec![(self.source.clone(), "/source".into()), (files, "/files".into())],
@@ -755,10 +756,18 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
                 copy_in.push((f.clone(), format!("/tmp/{dir}:{name}")));
             }
         }
-        let script = format!(
+        let download = format!(
             r#"mkdir /tmp/old /tmp/new
 for f in /tmp/old:* /tmp/new:*; do mv "$f" "/tmp/$(basename "$f" | sed 's|:|/|')"; done
-install_files() {{
+download() {{
+{}
+}}
+download /tmp/old/* || echo 'the published version cannot be installed any more'
+download /tmp/new/*"#,
+            self.target.builder.download
+        );
+        let script = format!(
+            r#"install_files() {{
 {}
 }}
 echo 'upgrade from the published version'
@@ -770,11 +779,14 @@ fi
 install_files /tmp/new/*"#,
             self.target.builder.test
         );
-        self.docker.run(&self.target, Run { image: clean, script: &script, copy_in, ..Default::default() }).await.map(drop)
+        self.docker
+            .run(&self.target, Run { image: clean, download: Some(&download), script: &script, copy_in, ..Default::default() })
+            .await
+            .map(drop)
     }
 
     /// Installs packages, and those of ours they need, into the clean image and runs the
-    /// manifest's tests.
+    /// manifest's tests. Both run code from the package as root, so without a network.
     pub async fn test(&self, clean: &str, files: &[PathBuf], own: &BTreeSet<String>) -> Result<()> {
         let mut copy_in = Vec::new();
         for f in files.iter().chain(closure(&self.own, own).into_iter().map(|p| &p.file)) {
@@ -791,7 +803,20 @@ install_files /tmp/new/*"#,
             script += &format!("echo {}\nbash -euo pipefail -c {}\n", shell_quote(&format!("+ {t}")), shell_quote(t));
         }
         let args = copy_in.iter().map(|(_, to)| to.clone()).collect();
-        self.docker.run(&self.target, Run { image: clean, script: &script, copy_in, args, ..Default::default() }).await.map(drop)
+        self.docker
+            .run(
+                &self.target,
+                Run {
+                    image: clean,
+                    download: Some(&self.target.builder.download),
+                    script: &script,
+                    copy_in,
+                    args,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(drop)
     }
 }
 
