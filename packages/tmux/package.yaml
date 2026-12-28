@@ -1,0 +1,35 @@
+name: tmux
+version: 3.8a
+release: 1
+summary: Terminal multiplexer
+homepage: https://tmux.github.io/
+license: ISC
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/tmux/tmux/releases/download/3.8a/tmux-3.8a.tar.gz
+  sha256: fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9
+license_files: [COPYING]
+
+# Capabilities, never distro package names.
+build_requires:
+  - pkgconfig(libevent_core)
+  - pkgconfig(ncursesw)
+  - pkgconfig(libutf8proc)
+  - pkgconfig(libsystemd)
+  - cmd(bison)
+
+build:
+  system: autotools
+  configure: [--enable-utf8proc, --enable-systemd, --enable-sixel]
+
+# Run in a clean distro image with only the finished package installed.
+test:
+  - tmux -V | grep -F 3.8a
+  - tmux -f /dev/null new-session -d -s smoke 'sleep 30'
+  - tmux list-sessions | grep '^smoke:'
+  - tmux kill-server
+
+compare:
+  # Some distros split libtinfo out of ncurses, some do not.
+  equivalent_libs:
+    - [libtinfo, libtinfow, libncurses, libncursesw]

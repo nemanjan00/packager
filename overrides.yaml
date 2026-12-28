@@ -1,0 +1,6 @@
+# Capability -> package name, for cases automatic resolution gets wrong.
+# Keys are a target (debian-13) or a distro (debian). Target wins.
+debian:
+  cmd(bison): bison
+ubuntu:
+  cmd(bison): bison
