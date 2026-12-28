@@ -1,0 +1,5 @@
+#!/usr/bin/perl
+use strict;
+use POSIX;
+use JSON::XS;
+print encode_json({answer => 42}), "\n";

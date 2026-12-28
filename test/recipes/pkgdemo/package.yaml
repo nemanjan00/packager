@@ -1,0 +1,37 @@
+# A small library, split the way each distro does it. The source is only there because
+# every recipe has one; the code is written by the build script.
+name: pkgdemo
+version: "1.0"
+summary: Test library and tool
+description: Exercises split packages. Not useful otherwise.
+license: BSD-2-Clause
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/antirez/linenoise/archive/refs/tags/1.0.tar.gz
+  sha256: f5054a4fe120d43d85427cf58af93e56b9bb80389d507a9bec9b75531a340014
+build_requires: [pkgconfig(zlib)]
+build:
+  system: script
+  script: |
+    echo 'int pkgdemo_answer(void) { return 42; }' > lib.c
+    echo 'int pkgdemo_answer(void);' > pkgdemo.h
+    printf '#include <stdio.h>\n#include "pkgdemo.h"\nint main(void) { printf("%%d\\n", pkgdemo_answer()); return 0; }\n' > main.c
+    cc $CFLAGS $LDFLAGS -fPIC -shared -Wl,-soname,libpkgdemo.so.1 -o libpkgdemo.so.1.0 lib.c
+    ln -s libpkgdemo.so.1.0 libpkgdemo.so.1 && ln -s libpkgdemo.so.1 libpkgdemo.so
+    cc $CFLAGS $LDFLAGS -o pkgdemo main.c -L. -lpkgdemo
+    install -Dm755 pkgdemo $DESTDIR/usr/bin/pkgdemo
+    install -Dm644 pkgdemo.h $DESTDIR/usr/include/pkgdemo.h
+    mkdir -p $DESTDIR$LIBDIR/pkgconfig && cp -a libpkgdemo.so* $DESTDIR$LIBDIR/
+    printf 'Name: pkgdemo\nDescription: test\nVersion: 1.0\nRequires.private: zlib\nLibs: -lpkgdemo\n' > $DESTDIR$LIBDIR/pkgconfig/pkgdemo.pc
+packages:
+  - name: pkgdemo-libs
+    names: {debian: libpkgdemo1}
+    summary: Test library
+    files: ["$LIBDIR/libpkgdemo.so.*"]
+  - name: pkgdemo-devel
+    names: {debian: libpkgdemo-dev}
+    summary: Test library, development files
+    files: [/usr/include/*, "$LIBDIR/libpkgdemo.so", "$LIBDIR/pkgconfig/*"]
+    only: [debian, fedora] # Arch keeps these in the main package
+test:
+  - pkgdemo | grep -x 42

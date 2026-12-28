@@ -4,3 +4,5 @@
 debian:
   cmd(bison): bison
   soname(libsystemd.so.0): libsystemd0 # debian-12 also has libelogind0
+arch:
+  pkgconfig(zlib): zlib # not the zlib-ng drop-in

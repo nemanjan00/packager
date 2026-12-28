@@ -36,6 +36,11 @@ pub struct Builder {
     pub sign: Vec<SignRule>,
     pub setup: String,
     pub setup_install: String,
+    /// A dependency on the same version of a sibling package, and on a minimum version.
+    pub exact: String,
+    pub minimum: String,
+    /// What a module directory for one Python version depends on; {v} is it, {next} the one after.
+    pub python_abi: Vec<String>,
 }
 
 /// Signs the files matching `glob`, writing `to` next to each.
@@ -77,6 +82,8 @@ pub fn native_arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
+        "arm" => "armv7",
+        "x86" => "386",
         other => other,
     }
 }
@@ -107,8 +114,36 @@ impl Target {
         match self.arch.as_str() {
             "amd64" => "x86_64",
             "arm64" => "aarch64",
+            "armv7" => "armv7l",
+            "386" => "i686",
             other => other,
         }
+    }
+
+    /// The Debian name, used in apt repositories.
+    pub fn debian_arch(&self) -> &str {
+        match self.arch.as_str() {
+            "armv7" => "armhf",
+            "386" => "i386",
+            other => other,
+        }
+    }
+
+    pub fn platform(&self) -> String {
+        match self.arch.as_str() {
+            "armv7" => "linux/arm/v7".into(),
+            other => format!("linux/{other}"),
+        }
+    }
+
+    pub fn is_32bit(&self) -> bool {
+        matches!(self.arch.as_str(), "armv7" | "386")
+    }
+
+    /// Whether this machine needs QEMU for it.
+    pub fn is_emulated(&self) -> bool {
+        !matches!((native_arch(), self.arch.as_str()), (a, b) if a == b)
+            && (native_arch(), self.arch.as_str()) != ("amd64", "386")
     }
 
     /// The package release for the n-th rebuild of the same manifest version.
@@ -147,6 +182,8 @@ pub fn load_builders(text: &str) -> Result<Vec<Target>> {
             ("repo_path", &b.repo_path),
             ("setup", &b.setup),
             ("setup_install", &b.setup_install),
+            ("exact", &b.exact),
+            ("minimum", &b.minimum),
         ] {
             if v.is_empty() {
                 bail!("builders: {name}: {field} is missing");
@@ -253,7 +290,7 @@ mod tests {
     fn selection() {
         for (n, a, want) in [
             ("debian-13", "amd64", "debian-13-amd64"),
-            ("debian-13", "", "debian-13-amd64, debian-13-arm64"),
+            ("debian-13", "", "debian-13-386, debian-13-amd64, debian-13-arm64, debian-13-armv7"),
             ("arch,debian-12-arm64", "amd64,arm64", "arch-amd64, debian-12-arm64"),
         ] {
             assert_eq!(ids(&select(&all(), &names(n), &names(a)).unwrap()), want);

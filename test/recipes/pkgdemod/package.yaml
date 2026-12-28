@@ -1,0 +1,61 @@
+# A daemon that uses every kind of system integration, and links the library that only
+# our own repository has.
+name: pkgdemod
+version: "1.0"
+summary: Test daemon
+license: BSD-2-Clause
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/antirez/linenoise/archive/refs/tags/1.0.tar.gz
+  sha256: f5054a4fe120d43d85427cf58af93e56b9bb80389d507a9bec9b75531a340014
+build_requires: [pkgconfig(pkgdemo)]
+build:
+  system: script
+  script: |
+    cc $CFLAGS $LDFLAGS -o pkgdemod $FILES/pkgdemod.c $(pkg-config --libs pkgdemo)
+    install -Dm755 pkgdemod $DESTDIR/usr/bin/pkgdemod
+    printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("%%d %%d\\n", geteuid(), getegid()); return 0; }\n' > ids.c
+    cc $CFLAGS $LDFLAGS -o ids ids.c
+    install -Dm4755 ids $DESTDIR/usr/bin/pkgdemod-setuid
+    install -Dm755 ids $DESTDIR/usr/bin/pkgdemod-setgid
+    if [ -d /usr/lib/python3/dist-packages ]; then
+      site=/usr/lib/python3/dist-packages
+    else
+      site=$(python3 -c 'import sys; print("/usr/lib/python3.%d/site-packages" % sys.version_info[1])')
+    fi
+    info=$DESTDIR$site/pkgdemod-1.0.dist-info; mkdir -p $info
+    echo 'ANSWER = 42' > $DESTDIR$site/pkgdemod.py
+    printf 'Metadata-Version: 2.1\nName: pkgdemod\nVersion: 1.0\nRequires-Dist: requests>=2\nRequires-Dist: pywin32; sys_platform == "win32"\nRequires-Dist: sphinx; extra == "docs"\n' > $info/METADATA
+    mkdir -p $DESTDIR/usr/lib/systemd/system
+    printf '[Unit]\nDescription=Test daemon\n[Service]\nUser=_pkgdemod\nExecStart=/usr/bin/pkgdemod /var/lib/pkgdemod/state\n[Install]\nWantedBy=multi-user.target\n' > $DESTDIR/usr/lib/systemd/system/pkgdemod.service
+    sed 's/Test daemon/Second test daemon/;s/state/state2/' $DESTDIR/usr/lib/systemd/system/pkgdemod.service > $DESTDIR/usr/lib/systemd/system/pkgdemod-second.service
+files:
+  - {from: py, to: /usr/bin/pkgdemod-py, executable: true}
+  - {from: pl, to: /usr/bin/pkgdemod-pl, executable: true}
+  - {from: pkgdemod.conf, to: /etc/pkgdemod.conf}
+users:
+  - {name: _pkgdemod, description: Test daemon, home: /var/lib/pkgdemod}
+directories:
+  - {path: /var/lib/pkgdemod, owner: _pkgdemod, mode: 750}
+services:
+  - {unit: pkgdemod.service, enable: always}
+  - {unit: pkgdemod-second.service}
+permissions:
+  - {path: /usr/bin/pkgdemod-setuid, mode: 4755}
+  - {path: /usr/bin/pkgdemod-setgid, mode: 2755, group: _pkgdemod}
+scripts:
+  pre_install: echo pre_install >> /var/tmp/pkgdemod.log
+  post_install: |
+    echo "post_install $(id -u _pkgdemod > /dev/null && echo with user) 100%" >> /var/tmp/pkgdemod.log
+    exit 0
+  post_upgrade: echo post_upgrade >> /var/tmp/pkgdemod.log
+  pre_remove: echo pre_remove >> /var/tmp/pkgdemod.log
+  post_remove: echo post_remove >> /var/tmp/pkgdemod.log
+test:
+  - pkgdemod --once | grep -x 42
+  - test "$(stat -c %U:%a /var/lib/pkgdemod)" = _pkgdemod:750
+  - pkgdemod-py | grep -x 42
+  - pkgdemod-pl | grep -xF '{"answer":42}'
+  - python3 -c 'import os; os.setuid(65534); os.execv("/usr/bin/pkgdemod-setuid", ["x"])' | grep '^0 '
+  - test "$(stat -c %G:%a /usr/bin/pkgdemod-setgid)" = _pkgdemod:2755
+  - test "$(cat /var/tmp/pkgdemod.log)" = "$(printf 'pre_install\npost_install with user 100%%\n')"

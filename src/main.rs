@@ -3,6 +3,7 @@
 mod agent;
 mod builds;
 mod compare;
+mod contents;
 mod docker;
 mod fetch;
 mod git;
@@ -146,6 +147,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
             manifest: manifest.clone(),
             overrides: overrides.clone(),
             files: files.clone(),
+            own: Default::default(),
             target: t.clone(),
             source: source.clone(),
             rebuild: 0,
@@ -163,7 +165,9 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     let results = join_all(jobs.iter().map(|j| async {
         let r = j.build().await;
         if let Ok(r) = &r {
-            println!("{:<19} ok  {}", r.target, r.package);
+            for o in r.outputs(&manifest.name) {
+                println!("{:<19} ok  {}", r.target, o.file);
+            }
         }
         r
     }))
@@ -249,6 +253,7 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
 /// Rechecks published packages on schedule or on request, and removes our unused images:
 /// a new set of toolchain images is made every day.
 async fn maintain(app: Arc<server::App>, hours: u64) {
+    let mut published = app.builds.published.subscribe();
     loop {
         let scheduled = async {
             match hours {
@@ -266,8 +271,14 @@ async fn maintain(app: Arc<server::App>, hours: u64) {
                 }
             }
             _ = app.recheck.notified() => {}
+            Ok(recipe) = published.recv() => {
+                if let Err(e) = app.builds.recheck(Some(&recipe)).await {
+                    eprintln!("recheck: {e:#}");
+                }
+                continue;
+            }
         }
-        if let Err(e) = app.builds.recheck().await {
+        if let Err(e) = app.builds.recheck(None).await {
             eprintln!("recheck: {e:#}");
         }
     }

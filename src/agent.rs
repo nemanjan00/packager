@@ -218,11 +218,17 @@ Manifest fields:
   patches: list of file names, applied with patch -p1 before the build; {file: name, only: [scopes]} limits one to some distros
   files: list of {from: file name, to: /usr/... path, executable: true, only: [scopes]}, for things upstream does not ship, such as a desktop entry or icon
     Create the files themselves with write_file. A build script can also read them from $FILES
-  build_requires: capabilities only: pkgconfig(x), cmd(x), header(x.h). Never distro package names
+  users: list of {name, description, home, groups}; directories: list of {path, owner, group, mode}, created at install time under /var, /etc, /srv or /run
+  services: list of {unit: x.service, enable: distro|always|never, restart: true}. The build or files must install the unit in /usr/lib/systemd/system. Keep enable at distro unless told otherwise
+  permissions: list of {path, mode: 4755, owner, group}. Every setuid or setgid file must be listed; only do so if upstream needs it
+  scripts: {pre_install, post_install, post_upgrade, pre_remove, post_remove}: shell run as root on users' machines. A last resort: users, directories and services cover the usual needs
+  packages: list of {name, names: {debian: other-name}, summary, description, files: [patterns], only: [scopes], depends: [other package of this recipe], runtime}
+    Splits files out of the main package. Patterns match whole paths; $LIBDIR and $PYTHON stand for each distro's directories and * also matches /. Dependencies between the packages are found automatically
+  build_requires: capabilities only: pkgconfig(x), cmd(x), header(x.h), python(x), perl(X::Y). Never distro package names
   build: {system: autotools, configure: [flags]} or {system: script, script: "shell"}
     A script starts in the unpacked source. DESTDIR, LIBDIR, JOBS, NAME, VERSION and compiler flags are set. It must install into $DESTDIR with prefix /usr.
-  runtime: {requires, recommends, suggests}: lists of {needs: capability or [alternatives], for: reason}
-    Only for what scanning cannot see: dlopen'd libraries as soname(libx.so.1), commands as cmd(x), and so on
+  runtime: {requires, recommends, suggests, ignore}: lists of {needs: capability or [alternatives], for: reason}
+    Only for what scanning cannot see: dlopen'd libraries as soname(libx.so.1), commands as cmd(x), and so on. Interpreters, Python requirements and Perl modules are found automatically; ignore lists the ones that are not really needed
   test: shell lines run in a clean image with only the package installed
   compare: {equivalent_libs: [[liba, libb]], ignore_files: [globs]}
 Overrides map a capability to a package name for one scope: a distro (ubuntu also uses debian's), a release (debian-13) or a target. Use them only when lookup is ambiguous or wrong.
@@ -265,7 +271,7 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("delete_file", "Delete a file kept next to the manifest.", &["name"], &[]),
     (
         "find_package",
-        "Look up which package provides a capability, pkgconfig(x), cmd(x), header(x.h) or soname(libx.so.1), in every distro release.",
+        "Look up which package provides a capability, pkgconfig(x), cmd(x), header(x.h), python(x), perl(X::Y) or soname(libx.so.1), in every distro release.",
         &["capability"],
         &[],
     ),
@@ -298,7 +304,7 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("list_releases", "List recent releases and their files for a GitHub repository, given as owner/name.", &["name"], &[]),
     (
         "run_build",
-        "Build the draft and wait for the result. targets takes targets, releases or distros; without it, all targets. arm64 runs under slow emulation.",
+        "Build the draft and wait for the result. targets takes targets, releases or distros; without it, all targets. Other architectures than this machine's run under slow emulation.",
         &[],
         &["targets[]"],
     ),
@@ -903,6 +909,13 @@ pub fn risks(base: &Recipe, draft: &Recipe) -> Vec<String> {
         (old.compare != new.compare, "The comparison rules changed"),
         (old.build != new.build, "The build steps or configure flags changed"),
         (old.runtime != new.runtime, "The runtime dependencies changed"),
+        (old.scripts != new.scripts, "Scripts that run as root on users' machines changed"),
+        (old.permissions != new.permissions, "Setuid files or file owners changed"),
+        (
+            old.services != new.services || old.users != new.users || old.directories != new.directories,
+            "Services, users or directories changed",
+        ),
+        (old.packages != new.packages, "How files are divided between packages changed"),
         (old.patches != new.patches || old.files != new.files || base.files != draft.files, "Patches or extra files changed"),
     ]
     .into_iter()

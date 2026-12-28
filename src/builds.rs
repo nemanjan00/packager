@@ -1,7 +1,7 @@
 //! Runs builds, keeps their history and publishes them.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compare;
 use crate::docker::{Docker, Log};
 use crate::fetch;
-use crate::job::{BuildResult, Job};
+use crate::job::{BuildResult, Job, Output, OwnPackage};
 use crate::known::Known;
 use crate::manifest::{Files, Manifest, parse_overrides};
 use crate::repo::{Published, Repo};
@@ -108,6 +108,8 @@ pub struct Builds {
     running: Mutex<HashMap<String, Running>>,
     slots: Semaphore,
     cpus: usize,
+    /// Names of recipes that were just published, so packages that use them get checked.
+    pub published: tokio::sync::broadcast::Sender<String>,
 }
 
 #[derive(Clone)]
@@ -162,6 +164,7 @@ impl Builds {
             running: Default::default(),
             slots: Semaphore::new(parallel),
             cpus: (cores / parallel).max(1),
+            published: tokio::sync::broadcast::channel(64).0,
         }))
     }
 
@@ -227,8 +230,9 @@ impl Builds {
                 Some((k, s)) => {
                     let mut s = s.clone();
                     s.kept_from.get_or_insert_with(|| k.id.clone());
-                    let file = &s.result.as_ref().context("passed target without a result")?.package;
-                    link_or_copy(&self.dir.join(&k.id).join(file), &self.dir.join(&id).join(file))?;
+                    for o in s.result.as_ref().context("passed target without a result")?.outputs(&manifest.name) {
+                        link_or_copy(&self.dir.join(&k.id).join(&o.file), &self.dir.join(&id).join(&o.file))?;
+                    }
                     link_or_copy(&self.log_path(&k.id, &t.id), &self.log_path(&id, &t.id))?;
                     s
                 }
@@ -379,6 +383,7 @@ impl Builds {
                 manifest,
                 overrides,
                 files: Arc::new(files),
+                own: Arc::new(self.own_packages(t, &b.package)),
                 target: t.clone(),
                 source,
                 rebuild,
@@ -390,7 +395,10 @@ impl Builds {
             };
             let r = job.build().await;
             match &r {
-                Ok(r) => log.write(format!("\n=== passed ===\n{}\n", r.package).as_bytes()),
+                Ok(r) => {
+                    let files: String = r.outputs(&b.package).iter().map(|o| format!("{}\n", o.file)).collect();
+                    log.write(format!("\n=== passed ===\n{files}").as_bytes());
+                }
                 Err(e) => log.write(format!("\n=== failed ===\n{e:#}\n").as_bytes()),
             }
             r
@@ -455,39 +463,72 @@ impl Builds {
             if s.rebuild < self.repo.next_rebuild(t, &m) {
                 bail!("{}: a newer build of this version is already published, build again", s.id);
             }
-            let file = &s.result.as_ref().context("target without a result")?.package;
-            let p = Published {
-                package: m.name.clone(),
-                target: s.id.clone(),
-                version: m.version.clone(),
-                release: m.release,
-                rebuild: s.rebuild,
-                file: String::new(),
-                build: b.id.clone(),
-                published_at: now,
-                checked_at: None,
-                check_error: None,
-            };
-            add.push((p, self.dir.join(&b.id).join(file)));
+            for o in s.result.as_ref().context("target without a result")?.outputs(&m.name) {
+                let p = Published {
+                    package: o.name,
+                    recipe: m.name.clone(),
+                    target: s.id.clone(),
+                    version: m.version.clone(),
+                    release: m.release,
+                    rebuild: s.rebuild,
+                    file: String::new(),
+                    build: b.id.clone(),
+                    published_at: now,
+                    checked_at: None,
+                    check_error: None,
+                };
+                add.push((p, self.dir.join(&b.id).join(o.file)));
+            }
         }
         self.repo.publish(add).await?;
         self.update(&b.id, |b| b.published_at = Some(now));
+        let _ = self.published.send(m.name.clone());
         Ok(())
     }
 
-    /// Reinstalls every published package in today's distro images. Packages that stopped
-    /// working are rebuilt, and published if they pass.
-    pub async fn recheck(self: &Arc<Self>) -> Result<()> {
-        let published: Vec<(String, Published)> =
-            self.repo.list().into_iter().flat_map(|(r, v)| v.into_iter().map(move |p| (r.clone(), p))).collect();
-        let checks = published.iter().map(|(release, p)| async move {
+    /// What we published for a target, except by one recipe, for others to build on.
+    fn own_packages(&self, t: &Target, except: &str) -> Vec<OwnPackage> {
+        let mut out = Vec::new();
+        for p in self.repo.list().remove(&t.release).unwrap_or_default() {
+            if p.target != t.id || p.recipe() == except {
+                continue;
+            }
+            let Some(o) = self.output(&p) else { continue };
+            let file = self.repo.live().join(&t.release).join(&p.file);
+            out.push(OwnPackage { name: p.package, file, provides: o.provides, needs: o.own });
+        }
+        out
+    }
+
+    /// What the build recorded about a published package.
+    pub fn output(&self, p: &Published) -> Option<Output> {
+        let all = lock(&self.all);
+        let r = all.get(&p.build)?.targets.iter().find(|s| s.id == p.target)?.result.as_ref()?;
+        r.outputs(p.recipe()).into_iter().find(|o| o.name == p.package)
+    }
+
+    /// Reinstalls published packages in today's distro images: all of them, or those that
+    /// need what a recipe just published. Packages that stopped working are rebuilt, and
+    /// published if they pass.
+    pub async fn recheck(self: &Arc<Self>, users_of: Option<&str>) -> Result<()> {
+        // All packages of a recipe are installed together, as they were when it was built.
+        let mut groups: BTreeMap<(String, String), Vec<Published>> = BTreeMap::new();
+        let all: Vec<Published> = self.repo.list().into_values().flatten().collect();
+        for p in &all {
+            groups.entry((p.recipe().into(), p.target.clone())).or_default().push(p.clone());
+        }
+        if let Some(recipe) = users_of {
+            let changed: BTreeSet<&str> = all.iter().filter(|p| p.recipe() == recipe).map(|p| p.package.as_str()).collect();
+            let uses = |p: &Published| self.output(p).is_some_and(|o| o.own.iter().any(|n| changed.contains(n.as_str())));
+            groups.retain(|(r, _), v| r != recipe && v.iter().any(uses));
+        }
+        let checks = groups.iter().map(|((recipe, target), v)| async move {
             let _slot = self.slots.acquire().await?;
-            let (Some(t), Some(b)) = (self.targets.iter().find(|t| t.id == p.target), self.get(&p.build)) else {
+            let (Some(t), Some(b)) = (self.targets.iter().find(|t| t.id == *target), self.get(&v[0].build)) else {
                 return Ok(None);
             };
-            let file = self.repo.live().join(release).join(&p.file);
-            let error = self.retest(t, &b, &file).await.err().map(|e| format!("{e:#}"));
-            self.repo.set_check(&p.target, &p.package, error.clone())?;
+            let error = self.retest(t, &b, v).await.err().map(|e| format!("{e:#}"));
+            self.repo.set_check(target, recipe, error.clone())?;
             Ok::<_, anyhow::Error>(error.map(|_| (b, t.clone())))
         });
         let mut broken: BTreeMap<String, (Build, Vec<Target>)> = BTreeMap::new();
@@ -510,13 +551,16 @@ impl Builds {
         Ok(())
     }
 
-    async fn retest(&self, t: &Target, b: &Build, file: &Path) -> Result<()> {
+    async fn retest(&self, t: &Target, b: &Build, packages: &[Published]) -> Result<()> {
         let docker = Docker { cpus: self.cpus, ..Docker::quiet(&CancellationToken::new()) };
         let (clean, _) = docker.toolchain(&self.cache, t).await?;
+        let files: Vec<PathBuf> = packages.iter().map(|p| self.repo.live().join(&t.release).join(&p.file)).collect();
+        let own = packages.iter().filter_map(|p| self.output(p)).flat_map(|o| o.own).collect();
         let job = Job {
             manifest: Arc::new(Manifest::parse(&b.manifest)?),
             overrides: Default::default(),
             files: Default::default(),
+            own: Arc::new(self.own_packages(t, &b.package)),
             target: t.clone(),
             source: PathBuf::new(),
             rebuild: 0,
@@ -526,7 +570,7 @@ impl Builds {
             signer: None,
             on_stage: Box::new(|_| {}),
         };
-        job.test(&clean, file).await
+        job.test(&clean, &files, &own).await
     }
 }
 

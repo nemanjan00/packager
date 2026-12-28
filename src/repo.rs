@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,9 @@ use crate::util::{link_or_copy, lock, random_id, write_file};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Published {
     pub package: String,
+    /// The recipe that made it; empty in old entries, where it is the package's name.
+    #[serde(default)]
+    pub recipe: String,
     pub target: String,
     pub version: String,
     pub release: u32,
@@ -33,6 +36,12 @@ pub struct Published {
     pub checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub check_error: Option<String>,
+}
+
+impl Published {
+    pub fn recipe(&self) -> &str {
+        if self.recipe.is_empty() { &self.package } else { &self.recipe }
+    }
 }
 
 type State = BTreeMap<String, Vec<Published>>;
@@ -66,7 +75,7 @@ impl Repo {
     /// The counter that makes a new build an upgrade over what is published.
     pub fn next_rebuild(&self, t: &Target, m: &Manifest) -> u32 {
         let state = lock(&self.state);
-        let published = state.get(&t.release).and_then(|v| v.iter().find(|p| p.target == t.id && p.package == m.name));
+        let published = state.get(&t.release).and_then(|v| v.iter().find(|p| p.target == t.id && p.recipe() == m.name));
         match published {
             Some(p) if p.version == m.version => {
                 if t.builder.rebuild.is_empty() {
@@ -81,9 +90,9 @@ impl Repo {
         }
     }
 
-    pub fn set_check(&self, target: &str, package: &str, error: Option<String>) -> Result<()> {
+    pub fn set_check(&self, target: &str, recipe: &str, error: Option<String>) -> Result<()> {
         let mut state = lock(&self.state);
-        for p in state.values_mut().flatten().filter(|p| p.target == target && p.package == package) {
+        for p in state.values_mut().flatten().filter(|p| p.target == target && p.recipe() == recipe) {
             p.checked_at = Some(Utc::now());
             p.check_error = error.clone();
         }
@@ -101,12 +110,22 @@ impl Repo {
         let old = self.list();
         let mut next = State::new();
         let mut files: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
+        // A new build replaces everything its recipe had there, also packages it no longer makes.
+        for (p, _) in &add {
+            let release = self.targets.iter().find(|t| t.id == p.target).map(|t| t.release.clone()).unwrap_or_default();
+            let list = next.entry(release.clone()).or_insert_with(|| old.get(&release).cloned().unwrap_or_default());
+            list.retain(|q| !(q.target == p.target && q.recipe() == p.recipe()));
+        }
+        for (p, _) in &add {
+            if let Some(q) = next.values().flatten().find(|q| q.target == p.target && q.package == p.package) {
+                bail!("{} already publishes a package called {}", q.recipe(), p.package);
+            }
+        }
         for (mut p, src) in add {
             let t = self.targets.iter().find(|t| t.id == p.target).ok_or_else(|| anyhow!("unknown target {}", p.target))?;
             let name = src.file_name().and_then(|n| n.to_str()).context("package file name")?;
             p.file = format!("{}/{name}", t.builder.repo_path.replace("{machine}", t.machine()));
             let list = next.entry(t.release.clone()).or_insert_with(|| old.get(&t.release).cloned().unwrap_or_default());
-            list.retain(|q| !(q.target == p.target && q.package == p.package));
             files.insert((t.release.clone(), p.file.clone()), src);
             list.push(p);
         }
@@ -146,7 +165,7 @@ impl Repo {
                         "--network",
                         "none",
                         "-e",
-                        &format!("ARCHES={}", join(|t| &t.arch)),
+                        &format!("ARCHES={}", join(Target::debian_arch)),
                         "-e",
                         &format!("MACHINES={}", join(Target::machine)),
                     ]

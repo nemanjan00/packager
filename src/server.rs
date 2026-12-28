@@ -211,7 +211,7 @@ async fn me(State(app): S) -> Json<Value> {
 }
 
 async fn targets(State(app): S) -> Json<Value> {
-    let view = |t: &Target| json!({"id": t.id, "release": t.release, "distro": t.distro, "arch": t.arch, "format": t.builder.format, "native": t.arch == native_arch()});
+    let view = |t: &Target| json!({"id": t.id, "release": t.release, "distro": t.distro, "arch": t.arch, "format": t.builder.format, "native": t.arch == native_arch(), "emulated": t.is_emulated()});
     Json(app.targets.iter().map(view).collect())
 }
 
@@ -233,8 +233,8 @@ struct PackageView {
 fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
     let manifest = app.store.manifest(name)?.ok_or_else(|| not_found("package"))?;
     let parsed = Manifest::parse(&manifest);
-    let mut published: Vec<Published> = app.repo.list().into_values().flatten().filter(|p| p.package == name).collect();
-    published.sort_by(|a, b| a.target.cmp(&b.target));
+    let mut published: Vec<Published> = app.repo.list().into_values().flatten().filter(|p| p.recipe() == name).collect();
+    published.sort_by(|a, b| (&a.target, &a.package).cmp(&(&b.target, &b.package)));
     let m = parsed.as_ref().ok();
     Ok(PackageView {
         name: name.into(),
@@ -548,8 +548,8 @@ fn label(release: &str) -> String {
 /// What the public may know about a package: only what is in the repositories.
 fn catalog_entry(app: &App, name: &str) -> Option<Value> {
     let published = app.repo.list();
-    let of_package = |release: &str| published.get(release).into_iter().flatten().filter(|p| p.package == name);
-    let latest = published.values().flatten().filter(|p| p.package == name).max_by_key(|p| p.published_at)?;
+    let of_package = |release: &str| published.get(release).into_iter().flatten().filter(|p| p.recipe() == name);
+    let latest = published.values().flatten().filter(|p| p.recipe() == name).max_by_key(|p| p.published_at)?;
     let m = Manifest::parse(&app.builds.get(&latest.build)?.manifest).ok()?;
     let mut releases: Vec<Value> = Vec::new();
     let mut distros: Vec<String> = Vec::new();
@@ -559,12 +559,15 @@ fn catalog_entry(app: &App, name: &str) -> Option<Value> {
         }
         let files: Vec<&Published> = of_package(&t.release).collect();
         let Some(first) = files.first() else { continue };
-        let arch = |p: &Published| app.targets.iter().find(|t| t.id == p.target).map(|t| t.arch.clone());
+        let arches: std::collections::BTreeSet<&str> =
+            files.iter().filter_map(|p| Some(app.targets.iter().find(|t| t.id == p.target)?.arch.as_str())).collect();
+        // Devel packages and the like, which people install by name when they need them.
+        let extras: std::collections::BTreeSet<&str> = files.iter().map(|p| p.package.as_str()).filter(|n| *n != name).collect();
         let install = t.builder.setup_install.trim().replace("{package}", name);
         push_new(&mut distros, label(&t.distro));
         releases.push(json!({
             "release": t.release, "label": label(&t.release), "install": install, "version": first.version,
-            "arches": files.iter().filter_map(|p| arch(p)).collect::<Vec<_>>(),
+            "arches": arches, "extras": extras,
         }));
     }
     let platforms: Vec<&str> = releases.iter().filter_map(|r| r["label"].as_str()).collect();
@@ -576,7 +579,8 @@ fn catalog_entry(app: &App, name: &str) -> Option<Value> {
 }
 
 async fn catalog(State(app): S) -> Json<Value> {
-    let names: std::collections::BTreeSet<String> = app.repo.list().into_values().flatten().map(|p| p.package).collect();
+    let names: std::collections::BTreeSet<String> =
+        app.repo.list().into_values().flatten().map(|p| p.recipe().to_string()).collect();
     let packages: Vec<Value> = names.iter().filter_map(|n| catalog_entry(&app, n)).collect();
     Json(json!({"count": packages.len(), "packages": packages}))
 }
@@ -665,7 +669,7 @@ async fn dependencies(State(app): S, Path(release): Path<String>) -> Api {
         let Some(p) = published.iter().find(|p| p.package == name && p.target == t.id) else { continue };
         let build = app.builds.get(&p.build);
         let result = build.and_then(|b| b.targets.into_iter().find(|s| s.id == t.id)?.result);
-        let Some(r) = result else { continue };
+        let (Some(r), Some(o)) = (result, app.builds.output(p)) else { continue };
         let mut by_package: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (capability, package) in &r.build_deps {
             by_package.entry(package).or_default().push(capability);
@@ -673,8 +677,8 @@ async fn dependencies(State(app): S, Path(release): Path<String>) -> Api {
         let build: Value = by_package.into_iter().map(|(n, c)| json!({"name": n, "detail": c.join(", ")})).collect();
         let list = |v: &[String]| dependency_list(v.iter().map(String::as_str));
         packages.push(json!({
-            "name": name, "version": p.version, "target": t.id, "runtime": list(&r.requires),
-            "recommends": list(&r.recommends), "suggests": list(&r.suggests), "build": build,
+            "name": name, "version": p.version, "target": t.id, "recipe": p.recipe(), "runtime": list(&o.requires),
+            "recommends": list(&o.recommends), "suggests": list(&o.suggests), "build": build,
         }));
     }
     Ok(Json(json!({"release": release, "packages": packages})))

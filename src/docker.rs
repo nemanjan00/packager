@@ -86,7 +86,7 @@ impl Docker {
 
     /// Runs one docker command and returns its stdout. Both streams go to the log in order
     /// of arrival, and to the error if it fails.
-    async fn cmd(&self, args: &[String], stdin: &str, show: bool) -> Result<String> {
+    async fn cmd(&self, args: &[String], stdin: &[u8], show: bool) -> Result<String> {
         let mut child = Command::new("docker")
             .args(args)
             .stdin(Stdio::piped())
@@ -101,7 +101,7 @@ impl Docker {
         let work = async {
             let feed = async {
                 // A command that exits early closes the pipe; its status tells the story.
-                input.write_all(stdin.as_bytes()).await.ok();
+                input.write_all(stdin).await.ok();
                 drop(input);
             };
             let (_, stdout, stderr) = tokio::join!(feed, self.pump(out, &all, show), self.pump(err, &all, show));
@@ -149,31 +149,45 @@ impl Docker {
     async fn run_named(&self, name: &str, t: &Target, r: Run<'_>) -> Result<String> {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let mut create = s(&["create", "--name", name, "--label", LABEL, "--platform"]);
-        create.extend([format!("linux/{}", t.arch), "--cpus".into(), self.cpus.to_string()]);
+        create.extend([t.platform(), "--cpus".into(), self.cpus.to_string()]);
         create.extend(r.opts);
-        create.extend(s(&[r.image, "bash", "-euo", "pipefail", "-c", r.script, "packager"]));
-        create.extend(r.args);
-        self.cmd(&create, "", false).await?;
-        for (from, to) in r.copy_in {
-            self.cmd(&["cp".into(), path(&from)?, format!("{name}:{to}")], "", false).await?;
+        create.push(r.image.into());
+        if t.is_32bit() {
+            // Otherwise uname names the 64-bit CPU and build systems pick the wrong one.
+            create.push("linux32".into());
         }
-        let out = self.cmd(&s(&["start", "-a", name]), "", true).await?;
+        create.extend(s(&["bash", "-euo", "pipefail", "-c", r.script, "packager"]));
+        create.extend(r.args);
+        self.cmd(&create, b"", false).await?;
+        for (from, to) in r.copy_in {
+            self.cmd(&["cp".into(), path(&from)?, format!("{name}:{to}")], b"", false).await?;
+        }
+        let out = self.cmd(&s(&["start", "-a", name]), b"", true).await?;
         for (from, to) in r.copy_out {
-            self.cmd(&["cp".into(), format!("{name}:{from}"), path(&to)?], "", false).await?;
+            self.cmd(&["cp".into(), format!("{name}:{from}"), path(&to)?], b"", false).await?;
         }
         Ok(out)
     }
 
     /// Builds an image from a Dockerfile, or reuses it: the tag is the Dockerfile's hash.
-    pub async fn image(&self, t: &Target, dockerfile: &str) -> Result<String> {
-        let tag = format!("packager/{}:{}", t.id, &sha256(dockerfile.as_bytes())[..16]);
+    /// Files are added to the build context; their names must change with their content.
+    pub async fn image(&self, t: &Target, dockerfile: &str, files: &[(String, PathBuf)]) -> Result<String> {
+        let names: String = files.iter().map(|(n, _)| format!("\n{n}")).collect();
+        let tag = format!("packager/{}:{}", t.id, &sha256(format!("{dockerfile}{names}").as_bytes())[..16]);
         let inspect = ["image".into(), "inspect".into(), tag.clone()];
         let have = Command::new("docker").args(&inspect).stdout(Stdio::null()).stderr(Stdio::null()).status().await?;
         if !have.success() {
             let args =
-                ["build", "--progress=plain", "--platform", &format!("linux/{}", t.arch), "--label", LABEL, "-t", &tag, "-"]
-                    .map(String::from);
-            self.cmd(&args, dockerfile, true).await?;
+                ["build", "--progress=plain", "--platform", &t.platform(), "--label", LABEL, "-t", &tag, "-"].map(String::from);
+            let mut context = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(dockerfile.len() as u64);
+            header.set_mode(0o644);
+            context.append_data(&mut header, "Dockerfile", dockerfile.as_bytes())?;
+            for (name, file) in files {
+                context.append_path_with_name(file, name).with_context(|| file.display().to_string())?;
+            }
+            self.cmd(&args, &context.into_inner()?, true).await?;
         }
         Ok(tag)
     }
@@ -182,7 +196,7 @@ impl Docker {
     pub async fn toolchain(&self, cache: &Path, t: &Target) -> Result<(String, String)> {
         let clean = self.pin(cache, t).await?;
         // The date keeps package indexes fresh; a stale index gives 404s on install.
-        let base = self.image(t, &format!("FROM {clean}\n# {}\n{}", today(), t.builder.base)).await?;
+        let base = self.image(t, &format!("FROM {clean}\n# {}\n{}", today(), t.builder.base), &[]).await?;
         Ok((clean, base))
     }
 
@@ -203,12 +217,14 @@ impl Docker {
         struct Platform {
             os: String,
             architecture: String,
+            #[serde(default)]
+            variant: String,
         }
         let file = cache.join("images").join(today()).join(t.image.replace(['/', ':'], "_") + ".json");
         let raw = match std::fs::read_to_string(&file) {
             Ok(s) => s,
             Err(_) => {
-                let s = self.cmd(&["manifest".into(), "inspect".into(), t.image.clone()], "", false).await?;
+                let s = self.cmd(&["manifest".into(), "inspect".into(), t.image.clone()], b"", false).await?;
                 write_file(&file, s.as_bytes(), 0o644)?;
                 s
             }
@@ -217,7 +233,11 @@ impl Docker {
         let entry = index
             .manifests
             .into_iter()
-            .find(|m| m.platform.os == "linux" && m.platform.architecture == t.arch)
+            .find(|m| {
+                let p = &m.platform;
+                let arch = if p.architecture == "arm" { format!("arm{}", p.variant) } else { p.architecture.clone() };
+                p.os == "linux" && arch == t.arch
+            })
             .ok_or_else(|| anyhow!("{} has no linux/{} image", t.image, t.arch))?;
         let repo = match t.image.rsplit_once(':') {
             Some((repo, tag)) if !tag.contains('/') => repo,

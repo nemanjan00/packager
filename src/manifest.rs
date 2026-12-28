@@ -42,6 +42,21 @@ pub struct Manifest {
     #[serde(default)]
     pub runtime: Runtime,
     pub build: BuildSteps,
+    /// Parts of the build that go into packages of their own.
+    #[serde(default)]
+    pub packages: Vec<SubPackage>,
+    #[serde(default)]
+    pub users: Vec<User>,
+    /// Created at install time, for state and logs.
+    #[serde(default)]
+    pub directories: Vec<Directory>,
+    #[serde(default)]
+    pub services: Vec<Service>,
+    /// Files with special modes or owners. Setuid files must be listed here.
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub scripts: Scripts,
     #[serde(default)]
     pub test: Vec<String>,
     #[serde(default)]
@@ -81,6 +96,8 @@ pub struct Runtime {
     pub requires: Vec<RuntimeDep>,
     pub recommends: Vec<RuntimeDep>,
     pub suggests: Vec<RuntimeDep>,
+    /// Dependencies found in scripts that are not really needed.
+    pub ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -96,6 +113,119 @@ pub struct RuntimeDep {
 impl Runtime {
     pub fn all(&self) -> impl Iterator<Item = &RuntimeDep> {
         self.requires.iter().chain(&self.recommends).chain(&self.suggests)
+    }
+}
+
+/// Takes files out of the main package. On distros outside `only` they stay in it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubPackage {
+    pub name: String,
+    /// Other names by distro, release or target: {debian: libx-dev, fedora: libx-devel}.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    /// Patterns; $LIBDIR and $PYTHON stand for each distro's directories.
+    pub files: Vec<String>,
+    /// Names of other packages of this recipe, main one included. Most are found automatically.
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default)]
+    pub runtime: Runtime,
+    #[serde(default)]
+    pub only: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "slash")]
+    pub home: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Directory {
+    pub path: String,
+    #[serde(default = "root")]
+    pub owner: String,
+    /// The owner's group by default.
+    #[serde(default)]
+    pub group: String,
+    #[serde(default = "mode755", deserialize_with = "octal")]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub unit: String,
+    #[serde(default)]
+    pub enable: Enable,
+    /// Restart it on upgrades, where the distro does that.
+    #[serde(default = "yes")]
+    pub restart: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enable {
+    /// What users of that distro expect: Debian enables and starts, the others do not.
+    #[default]
+    Distro,
+    Always,
+    Never,
+}
+
+impl Enable {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Distro => "distro",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permission {
+    pub path: String,
+    #[serde(deserialize_with = "octal")]
+    pub mode: String,
+    #[serde(default = "root")]
+    pub owner: String,
+    #[serde(default = "root")]
+    pub group: String,
+}
+
+/// Shell run as root on users' machines. The same five moments on every distro.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Scripts {
+    pub pre_install: String,
+    pub post_install: String,
+    pub post_upgrade: String,
+    pub pre_remove: String,
+    pub post_remove: String,
+}
+
+impl Scripts {
+    pub fn all(&self) -> [(&'static str, &str); 5] {
+        [
+            ("pre_install", &self.pre_install),
+            ("post_install", &self.post_install),
+            ("post_upgrade", &self.post_upgrade),
+            ("pre_remove", &self.pre_remove),
+            ("post_remove", &self.post_remove),
+        ]
     }
 }
 
@@ -155,6 +285,36 @@ fn one() -> u32 {
     1
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn slash() -> String {
+    "/".into()
+}
+
+fn root() -> String {
+    "root".into()
+}
+
+fn mode755() -> String {
+    "755".into()
+}
+
+/// Accepts `mode: 4755` as well as `mode: "4755"`; both mean the octal digits.
+fn octal<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = match serde_yaml_ng::Value::deserialize(d)? {
+        serde_yaml_ng::Value::String(s) => s,
+        serde_yaml_ng::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let digits = s.trim_start_matches('0');
+    if (3..=4).contains(&digits.len()) && digits.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Ok(digits.into());
+    }
+    Err(serde::de::Error::custom("mode must be octal digits, such as 755 or 4755"))
+}
+
 fn misc() -> String {
     "misc".into()
 }
@@ -190,9 +350,13 @@ re!(NAME, r"^[a-z0-9][a-z0-9+.-]*$");
 re!(VERSION, r"^[0-9][A-Za-z0-9.+~]*$");
 re!(SHA256, r"^[0-9a-f]{64}$");
 re!(PACKAGE, r"^[A-Za-z0-9][A-Za-z0-9+._-]*$");
-re!(CAPABILITY, r"^(pkgconfig|cmd|header|soname)\(([A-Za-z0-9][A-Za-z0-9+._/-]*)\)$");
+re!(CAPABILITY, r"^(pkgconfig|cmd|header|soname|python|perl)\(([A-Za-z0-9][A-Za-z0-9+._/:-]*)\)$");
 re!(FILE, r"^[A-Za-z0-9][A-Za-z0-9._+-]*$");
 re!(INSTALL_PATH, r"^/(usr|etc)(/[A-Za-z0-9._+@-]+)+$");
+re!(ACCOUNT, r"^[a-z_][a-z0-9_-]{0,30}$");
+re!(UNIT, r"^[A-Za-z0-9][A-Za-z0-9._-]*@?\.(service|socket|timer|path)$");
+re!(STATE_PATH, r"^/(var|etc|srv|run)(/[A-Za-z0-9._+@-]+)+$");
+re!(FILE_PATTERN, r"^(/(usr|etc)|\$LIBDIR|\$PYTHON)/[A-Za-z0-9._+@*?\[\]/-]+$");
 re!(SECTION, r"^[a-z0-9/-]+$");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,9 +367,9 @@ pub struct Capability {
 
 impl Capability {
     pub fn parse(s: &str) -> Result<Self> {
-        let c = CAPABILITY
-            .captures(s)
-            .ok_or_else(|| anyhow!("bad capability {s:?}: want pkgconfig(x), cmd(x), header(x.h) or soname(x.so.1)"))?;
+        let c = CAPABILITY.captures(s).ok_or_else(|| {
+            anyhow!("bad capability {s:?}: want pkgconfig(x), cmd(x), header(x.h), python(x), perl(X::Y) or soname(x.so.1)")
+        })?;
         Ok(Self { kind: c[1].into(), name: c[2].into() })
     }
 }
@@ -257,7 +421,13 @@ impl Manifest {
                 Err(e) => check(false, e.to_string()),
             }
         }
-        for d in m.runtime.all() {
+        let runtimes = || std::iter::once(&m.runtime).chain(m.packages.iter().map(|p| &p.runtime));
+        for c in runtimes().flat_map(|r| &r.ignore) {
+            if let Err(e) = Capability::parse(c) {
+                check(false, e.to_string());
+            }
+        }
+        for d in runtimes().flat_map(|r| r.all()) {
             check(!d.needs.is_empty(), "runtime dependency without needs".into());
             check(!d.reason.contains(char::is_control), "a runtime reason must be a single line".into());
             for n in &d.needs {
@@ -266,6 +436,7 @@ impl Manifest {
                 }
             }
         }
+        m.check_system(&mut check);
         for g in &m.compare.ignore_files {
             check(glob::Pattern::new(g).is_ok(), format!("bad pattern {g:?}"));
         }
@@ -274,11 +445,64 @@ impl Manifest {
 }
 
 impl Manifest {
+    fn check_system(&self, check: &mut impl FnMut(bool, String)) {
+        let plain = |p: &str| !p.split('/').any(|c| c == "." || c == "..");
+        let mut names = vec![self.name.as_str()];
+        for p in &self.packages {
+            check(NAME.is_match(&p.name), format!("bad package name {:?}", p.name));
+            check(p.names.values().all(|n| NAME.is_match(n)), format!("{}: bad name in names", p.name));
+            check(!names.contains(&p.name.as_str()), format!("two packages are called {}", p.name));
+            names.push(&p.name);
+            check(
+                !p.summary.trim().is_empty() && !p.summary.contains(char::is_control),
+                format!("{}: summary must be one line", p.name),
+            );
+            check(!p.files.is_empty(), format!("{}: files is empty", p.name));
+            for f in &p.files {
+                check(FILE_PATTERN.is_match(f) && glob::Pattern::new(f).is_ok(), format!("{}: bad pattern {f:?}", p.name));
+            }
+        }
+        for d in self.packages.iter().flat_map(|p| &p.depends) {
+            check(names.contains(&d.as_str()), format!("depends: {d} is not a package of this recipe"));
+        }
+        for u in &self.users {
+            check(ACCOUNT.is_match(&u.name) && u.name != "root", format!("bad user name {:?}", u.name));
+            check(u.groups.iter().all(|g| ACCOUNT.is_match(g)), format!("{}: bad group name", u.name));
+            check(u.home == "/" || STATE_PATH.is_match(&u.home) && plain(&u.home), format!("{}: bad home {:?}", u.name, u.home));
+            check(
+                !u.description.contains(|c: char| c.is_control() || c == '"' || c == ':'),
+                format!("{}: bad description", u.name),
+            );
+        }
+        for d in &self.directories {
+            check(
+                STATE_PATH.is_match(&d.path) && plain(&d.path),
+                format!("directories must be under /var, /etc, /srv or /run, got {:?}", d.path),
+            );
+            check(
+                ACCOUNT.is_match(&d.owner) && (d.group.is_empty() || ACCOUNT.is_match(&d.group)),
+                format!("{}: bad owner", d.path),
+            );
+        }
+        for s in &self.services {
+            check(UNIT.is_match(&s.unit), format!("bad unit name {:?}", s.unit));
+        }
+        for p in &self.permissions {
+            check(INSTALL_PATH.is_match(&p.path) && plain(&p.path), format!("permissions: bad path {:?}", p.path));
+            check(ACCOUNT.is_match(&p.owner) && ACCOUNT.is_match(&p.group), format!("{}: bad owner", p.path));
+        }
+    }
+
     /// Checks what the manifest alone cannot know: that its files exist, and that every
     /// `only` names something real. A typo there would silently drop a patch.
     pub fn check_files(&self, files: &Files, scopes: &[&str]) -> Result<()> {
         let mut errors = Vec::new();
         let patches = self.patches.iter().map(|p| (&p.file, &p.only));
+        for (p, scope) in self.packages.iter().flat_map(|p| p.only.iter().chain(p.names.keys()).map(move |s| (p, s))) {
+            if !scopes.contains(&scope.as_str()) {
+                errors.push(format!("{}: unknown distro or target {scope:?}", p.name));
+            }
+        }
         for (name, only) in patches.chain(self.files.iter().map(|f| (&f.from, &f.only))) {
             if !files.contains_key(name) {
                 errors.push(format!("the file {name} does not exist"));
@@ -366,6 +590,33 @@ mod tests {
     }
 
     #[test]
+    fn system_integration() {
+        let base = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
+        let with = |s: &str| Manifest::parse(&format!("{base}\n{s}\n"));
+        let m = with(
+            "users: [{name: _x, home: /var/lib/x}]\ndirectories: [{path: /var/lib/x, owner: _x, mode: 0750}]\nservices: [{unit: x.service, enable: always}]\npermissions: [{path: /usr/bin/x, mode: 4755}]\npackages: [{name: libx, summary: s, files: ['$LIBDIR/libx.so.*'], names: {debian: libx1}}]",
+        )
+        .unwrap();
+        assert_eq!((m.directories[0].mode.as_str(), m.permissions[0].mode.as_str()), ("750", "4755"));
+        assert!(m.check_files(&Files::new(), &["debian"]).is_ok() && m.check_files(&Files::new(), &["fedora"]).is_err());
+        for bad in [
+            "users: [{name: root}]",
+            "users: [{name: 'a b'}]",
+            "directories: [{path: /home/x}]",
+            "directories: [{path: /var/../root}]",
+            "services: [{unit: 'x.service; id'}]",
+            "services: [{unit: x.service, enable: sometimes}]",
+            "permissions: [{path: /usr/bin/x, mode: 9999}]",
+            "permissions: [{path: /usr/bin/x, mode: 'u+s'}]",
+            "packages: [{name: tmux, summary: s, files: [/usr/bin/x]}]",
+            "packages: [{name: x, summary: s, files: [bin/x]}]",
+            "packages: [{name: x, summary: s, files: [/usr/bin/x], depends: [y]}]",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn patches_and_files() {
         let base = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
         let with = |s: &str| Manifest::parse(&format!("{base}\n{s}\n"));
@@ -388,7 +639,14 @@ mod tests {
 
     #[test]
     fn capabilities() {
-        for s in ["pkgconfig(gtk+-3.0)", "cmd(bison)", "header(sys/queue.h)", "soname(libx.so.1)"] {
+        for s in [
+            "perl(JSON::XS)",
+            "python(ruamel.yaml)",
+            "pkgconfig(gtk+-3.0)",
+            "cmd(bison)",
+            "header(sys/queue.h)",
+            "soname(libx.so.1)",
+        ] {
             assert_eq!(Capability::parse(s).unwrap().to_string(), s);
         }
         for s in ["libssl-dev", "cmd()", "cmd(a b)", "cmd($(id))", "cmd(-x)", "cmd(x);id", "cmd(x)\n"] {

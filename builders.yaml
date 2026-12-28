@@ -15,12 +15,20 @@
 # scan     prints runtime dependencies of the ELF files in "$@", one per line
 # pack     builds one package file into /out from the tree in /stage, using the variables
 #          NAME VERSION RELEASE SUMMARY DESCRIPTION SECTION HOMEPAGE LICENSE MAINTAINER
-#          MACHINE and the files /meta/{requires,recommends,suggests}, one
-#          "name<TAB>reason" per line
-# test     installs the package file "$1" into a clean image
+#          MACHINE and tab-separated files in /meta, absent when there is nothing to do:
+#            requires, recommends, suggests   name, reason
+#            services                         unit, enable (distro|always|never), restart (1|0)
+#            owners                           mode, owner, group, path
+#            users, tmpfiles                  the stage has sysusers.d or tmpfiles.d/$NAME.conf
+#            shlibs                           Debian's shlibs lines for public libraries
+#            scripts/{pre_install,post_install,post_upgrade,pre_remove,post_remove}
+#            hooks                            exists if the package needs any install script
+# test     installs the package files "$@" into a clean image
 # index    writes repository metadata to /out for the packages in /repo;
-#          $ARCHES holds Docker names (amd64), $MACHINES uname names (x86_64)
+#          $ARCHES holds Debian names (amd64), $MACHINES uname names (x86_64)
 #
+# exact, minimum  dependencies on {name} with {version}
+# python_abi      what modules for one Python version need, {v} and {next} being 3.13 and 3.14
 # rebuild    appended to the release when the same version is built again. Without
 #            it the release number itself goes up (pacman wants an integer).
 # repo_path  where packages live in the repository; {machine} is the uname name
@@ -32,7 +40,7 @@ deb:
   license_dir: /usr/share/doc
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
-    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils && apt-file update
+    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl && apt-file update
   install: |
     apt-get install -y --no-install-recommends "$@"
   resolve: |
@@ -44,7 +52,14 @@ deb:
         cmd*) s="bin/$n"; re="(/usr)?/s?bin/$q";;
         header*) s="$n"; re="/usr/include/($arch/)?$q";;
         soname*) s="/$n"; re="(/usr)?/lib/($arch/)?$q";;
+        python*) # any case, and - _ . are the same in Python names
+          q=$(printf %s "$n" | sed -E 's/[-_.]+/[-_.]/g;s/[a-zA-Z]/[\l&\u&]/g')
+          apt-file search -x "^/usr/lib/python3/dist-packages/$q-[^/]*\.(dist|egg)-info(/(METADATA|PKG-INFO))?\$" | cut -d: -f1 | sort -u | sed "s|^|$cap\t|" || true
+          continue;;
+        perl*) s="/$(printf %s "$n" | sed 's|::|/|g').pm"; re="/usr/(share|lib/$arch)/perl(5|-base)?(/[0-9.]+)?${s%.pm}\.pm";;
       esac
+      # The package people mean: python3-minimal and perl-base lack most of the language.
+      case $cap in "cmd(python3)") printf '%s\tpython3\n' "$cap"; continue;; "cmd(perl)") printf '%s\tperl\n' "$cap"; continue;; esac
       apt-file search "$s" | grep -E "^[^:]+: $re\$" | cut -d: -f1 | sort -u | sed "s|^|$cap\t|" || true
     done
   env: |
@@ -58,25 +73,108 @@ deb:
     printf '%s\n' "$out" | sed -n 's/^shlibs:Depends=//p' | sed 's/, /\n/g'
   pack: |
     arch=$(dpkg --print-architecture)
+    has() { [ -s "/meta/$1" ]; }
     cp -a /stage /tmp/root && cd /tmp/root
-    join() { cut -f1 "/meta/$2" | paste -sd, | sed -n "s/,/, /g;s/^./$1: &/p"; }
+    touch /tmp/requires
+    if has requires; then cut -f1 /meta/requires > /tmp/requires; fi
+    if has users; then echo 'systemd | systemd-standalone-sysusers | systemd-sysusers' >> /tmp/requires; fi
+    if has tmpfiles; then echo 'systemd | systemd-standalone-tmpfiles | systemd-tmpfiles' >> /tmp/requires; fi
+    join() { paste -sd, | sed -n "s/,/, /g;s/^./$1: &/p"; }
+    if has owners; then
+      while IFS=$'\t' read -r mode owner group path; do
+        # Another owner is set after installing, when it exists; until then, no special bits.
+        if [ "$owner:$group" != root:root ]; then mode=$(printf %o $((8#$mode & 8#777))); fi
+        chmod "$mode" ".$path"
+      done < /meta/owners
+    fi
     size=$(du -sk --apparent-size . | cut -f1)
     find . -type f -printf '%P\0' | sort -z | xargs -0 -r md5sum > /tmp/md5sums
     mkdir DEBIAN && mv /tmp/md5sums DEBIAN/
     if [ -d etc ]; then find etc -type f -printf '/%p\n' > DEBIAN/conffiles; fi
+    if has shlibs; then
+      cp /meta/shlibs DEBIAN/shlibs
+      echo 'activate-noawait ldconfig' > DEBIAN/triggers
+    fi
     {
       printf 'Package: %s\nVersion: %s-%s\nArchitecture: %s\n' "$NAME" "$VERSION" "$RELEASE" "$arch"
       printf 'Maintainer: %s\nInstalled-Size: %s\nSection: %s\nPriority: optional\n' "$MAINTAINER" "$size" "$SECTION"
-      join Depends requires; join Recommends recommends; join Suggests suggests
+      join Depends < /tmp/requires
+      if has recommends; then cut -f1 /meta/recommends | join Recommends; fi
+      if has suggests; then cut -f1 /meta/suggests | join Suggests; fi
       [ -z "$HOMEPAGE" ] || printf 'Homepage: %s\n' "$HOMEPAGE"
       printf 'Description: %s\n' "$SUMMARY"
       [ -z "$DESCRIPTION" ] || printf '%s\n' "$DESCRIPTION" | sed 's/^$/./;s/^/ /'
     } > DEBIAN/control
-    chmod 755 DEBIAN && chmod 644 DEBIAN/*
+    chmod 644 DEBIAN/*
+    if [ -e /meta/hooks ]; then
+      body() { if has "scripts/$1"; then printf '%s() (\n%s\n)\n' "$1" "$(cat "/meta/scripts/$1")"; fi; }
+      call() { if has "scripts/$1"; then echo "  $1"; else echo '  :'; fi; }
+      services() { if has services; then cat /meta/services; fi; }
+      {
+        printf '#!/bin/sh\nset -e\n'
+        body pre_install
+        echo 'if [ "$1" = install ] && [ -z "$2" ]; then'; call pre_install; echo fi
+      } > DEBIAN/preinst
+      {
+        printf '#!/bin/sh\nset -e\n'
+        body post_install; body post_upgrade
+        echo 'if [ "$1" = configure ]; then'
+        if has users; then echo "  systemd-sysusers $NAME.conf"; fi
+        if has owners; then
+          while IFS=$'\t' read -r mode owner group path; do
+            if [ "$owner:$group" != root:root ]; then
+              echo "  if ! dpkg-statoverride --list '$path' > /dev/null; then chown '$owner:$group' '$path'; chmod $mode '$path'; fi"
+            fi
+          done < /meta/owners
+        fi
+        if has tmpfiles; then echo "  systemd-tmpfiles --create $NAME.conf || true"; fi
+        echo '  if [ -z "$2" ]; then'; call post_install; echo '  else'; call post_upgrade; echo '  fi'
+        echo fi
+        # The same steps debhelper generates.
+        services | while IFS=$'\t' read -r unit enable restart; do
+          echo 'if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then'
+          if [ "$enable" = never ]; then
+            echo "  deb-systemd-helper update-state '$unit' > /dev/null || true"
+          else
+            echo "  deb-systemd-helper unmask '$unit' > /dev/null || true"
+            echo "  if deb-systemd-helper --quiet was-enabled '$unit'; then deb-systemd-helper enable '$unit' > /dev/null || true"
+            echo "  else deb-systemd-helper update-state '$unit' > /dev/null || true; fi"
+          fi
+          echo '  if [ -d /run/systemd/system ]; then'
+          echo '    systemctl --system daemon-reload > /dev/null || true'
+          first=start; again=try-restart
+          if [ "$enable" = never ]; then first=; fi
+          if [ "$restart" = 0 ]; then again=; fi
+          echo "    if [ -z \"\$2\" ]; then ${first:+deb-systemd-invoke $first '$unit' > /dev/null || true;} :; else ${again:+deb-systemd-invoke $again '$unit' > /dev/null || true;} :; fi"
+          echo '  fi'; echo fi
+        done
+      } > DEBIAN/postinst
+      {
+        printf '#!/bin/sh\nset -e\n'
+        body pre_remove
+        echo 'if [ "$1" = remove ]; then'
+        services | while IFS=$'\t' read -r unit _; do
+          echo "  if [ -d /run/systemd/system ]; then deb-systemd-invoke stop '$unit' > /dev/null || true; fi"
+        done
+        call pre_remove; echo fi
+      } > DEBIAN/prerm
+      {
+        printf '#!/bin/sh\nset -e\n'
+        body post_remove
+        echo 'if [ "$1" = remove ]; then'
+        if has services; then echo '  if [ -d /run/systemd/system ]; then systemctl --system daemon-reload > /dev/null || true; fi'; fi
+        call post_remove; echo fi
+        services | while IFS=$'\t' read -r unit _; do
+          echo "if [ \"\$1\" = purge ] && [ -x /usr/bin/deb-systemd-helper ]; then deb-systemd-helper purge '$unit' > /dev/null || true; fi"
+        done
+      } > DEBIAN/postrm
+      for f in preinst postinst prerm postrm; do sh -n DEBIAN/$f; chmod 755 DEBIAN/$f; done
+    fi
+    chmod 755 DEBIAN
     dpkg-deb --root-owner-group --build . "/out/${NAME}_${VERSION}-${RELEASE}_$arch.deb"
   test: |
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y --no-install-recommends "$1"
+    apt-get update -qq && apt-get install -y --no-install-recommends "$@"
   rebuild: "+b{n}"
   repo_path: pool
   index: |
@@ -102,12 +200,14 @@ deb:
     echo "deb [signed-by=/etc/apt/keyrings/packager.asc] {url}/repo/{release} stable main" | sudo tee /etc/apt/sources.list.d/packager.list
     sudo apt-get update
   setup_install: sudo apt-get install {package}
+  exact: "{name} (= {version})"
+  minimum: "{name} (>= {version})"
 
 rpm:
   format: rpm
   license_dir: /usr/share/licenses
   base: |
-    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build createrepo_c file diffutils findutils tar gzip xz bzip2 patch
+    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build systemd-rpm-macros python3-packaging perl-interpreter createrepo_c file diffutils findutils tar gzip xz bzip2 patch
   install: |
     dnf install -y --setopt=install_weak_deps=False "$@"
   resolve: |
@@ -118,6 +218,8 @@ rpm:
         cmd*) p=/usr/bin/$n;;
         header*) p=/usr/include/$n;;
         soname*) p="$n()(64bit)";;
+        python*) p="python3dist($(printf %s "$n" | tr 'A-Z_.' 'a-z--'))";;
+        perl*) p=$cap;;
       esac
       dnf -q repoquery --setopt=optional_metadata_types=filelists --latest-limit=1 --arch="$(uname -m),noarch" --qf '%{name}\n' --whatprovides "$p" | sort -u | sed "/^\$/d;s|^|$cap\t|"
     done
@@ -129,24 +231,63 @@ rpm:
     for f; do /usr/lib/rpm/elfdeps --requires "$f"; done | sort -u
   pack: |
     esc() { printf '%s' "$1" | sed 's/%/%%/g'; }
+    has() { [ -s "/meta/$1" ]; }
+    list() { if has "$1"; then cut -f1 "/meta/$1" | sed "s/^/$2: /"; fi; }
+    body() { if has "scripts/$1"; then printf '%s() (\n%s\n)\n' "$1" "$(sed 's/%/%%/g' "/meta/scripts/$1")"; fi; }
+    call() { if has "scripts/$1"; then echo "  $1"; else echo '  :'; fi; }
+    services() { if has services; then cat /meta/services; fi; }
+    # Fedora enables what its presets say, so that is where "always" goes.
+    always=$(services | awk -F'\t' '$2 == "always" { print "enable " $1 }')
+    if [ -n "$always" ]; then
+      mkdir -p /stage/usr/lib/systemd/system-preset
+      printf '%s\n' "$always" > "/stage/usr/lib/systemd/system-preset/50-$NAME.preset"
+    fi
     {
       printf '%%global debug_package %%{nil}\n%%global __os_install_post %%{nil}\n%%global _build_id_links none\n%%global _buildhost packager\n'
       printf 'Name: %s\nVersion: %s\nRelease: %s\n' "$NAME" "$VERSION" "$RELEASE"
       printf 'Summary: %s\nLicense: %s\nPackager: %s\n' "$(esc "$SUMMARY")" "$(esc "$LICENSE")" "$(esc "$MAINTAINER")"
       [ -z "$HOMEPAGE" ] || printf 'URL: %s\n' "$(esc "$HOMEPAGE")"
       echo 'AutoReq: no' # we scanned already; provides are still generated
-      cut -f1 /meta/requires | sed 's/^/Requires: /'
-      cut -f1 /meta/recommends | sed 's/^/Recommends: /'
-      cut -f1 /meta/suggests | sed 's/^/Suggests: /'
+      list requires Requires; list recommends Recommends; list suggests Suggests
+      if has services; then echo '%{?systemd_ordering}'; fi
+      if has tmpfiles; then echo 'Requires(post): /usr/bin/systemd-tmpfiles'; fi
       printf '%%description\n%s\n' "$(esc "${DESCRIPTION:-$SUMMARY}")"
-      printf '%%install\nmkdir -p %%{buildroot}\ncp -a /stage/. %%{buildroot}/\n%%files\n%%defattr(-,root,root,-)\n'
+      printf '%%install\nmkdir -p %%{buildroot}\ncp -a /stage/. %%{buildroot}/\n'
+      if [ -e /meta/hooks ]; then
+        # rpm itself creates the users in sysusers.d before it unpacks any file.
+        echo '%pre'; body pre_install
+        echo 'if [ $1 -eq 1 ]; then'; call pre_install; echo fi
+        echo '%post'; body post_install; body post_upgrade
+        if has tmpfiles; then echo "systemd-tmpfiles --create $NAME.conf || :"; fi
+        echo 'if [ $1 -eq 1 ]; then'; call post_install; echo else; call post_upgrade; echo fi
+        services | while IFS=$'\t' read -r unit _; do echo "%systemd_post $unit"; done
+        echo '%preun'; body pre_remove
+        services | while IFS=$'\t' read -r unit _; do echo "%systemd_preun $unit"; done
+        echo 'if [ $1 -eq 0 ]; then'; call pre_remove; echo fi
+        echo '%postun'; body post_remove
+        services | while IFS=$'\t' read -r unit _ restart; do
+          if [ "$restart" = 1 ]; then echo "%systemd_postun_with_restart $unit"; else echo "%systemd_postun $unit"; fi
+        done
+        echo 'if [ $1 -eq 0 ]; then'; call post_remove; echo fi
+      fi
+      printf '%%files\n%%defattr(-,root,root,-)\n'
       cd /stage
       find . -mindepth 1 -type d -name "$NAME" -printf '%%dir "/%P"\n' | sed 's/^%%/%/'
-      find . \( -type f -o -type l \) -printf '/%P\n' | sort | sed 's/%/%%/g;s/.*/"&"/;s|^"/etc/|%config(noreplace) &|;s|^"/usr/share/licenses/|%license &|;s|^"/usr/share/doc/|%doc &|'
+      touch /tmp/owners
+      if has owners; then cp /meta/owners /tmp/owners; fi
+      find . \( -type f -o -type l \) -printf '/%P\n' | sort | awk -F'\t' '
+        FILENAME == "/tmp/owners" { attr[$4] = "%attr(" $1 ", " $2 ", " $3 ") "; next }
+        {
+          a = attr[$0]; p = $0; gsub(/%/, "%%", p); k = ""
+          if (p ~ /^\/etc\//) k = "%config(noreplace) "
+          else if (p ~ /^\/usr\/share\/licenses\//) k = "%license "
+          else if (p ~ /^\/usr\/share\/doc\//) k = "%doc "
+          print a k "\"" p "\""
+        }' /tmp/owners -
     } > /tmp/x.spec
     rpmbuild -bb --target "$MACHINE" --define '_topdir /tmp/rpm' --define '_rpmdir /out' --define '_rpmfilename %{name}-%{version}-%{release}.%{arch}.rpm' /tmp/x.spec
   test: |
-    dnf install -y --setopt=install_weak_deps=False "$1"
+    dnf install -y --setopt=install_weak_deps=False "$@"
   rebuild: ".{n}"
   repo_path: "{machine}"
   index: |
@@ -167,12 +308,15 @@ rpm:
     gpgkey={url}/key.asc
     EOF
   setup_install: sudo dnf install --from-repo=packager {package}
+  exact: "{name} = {version}"
+  minimum: "{name} >= {version}"
+  python_abi: ["python(abi) = {v}"]
 
 pacman:
   format: pacman
   license_dir: /usr/share/licenses
   base: |
-    RUN pacman -Syu --noconfirm --needed base-devel && pacman -Fy
+    RUN pacman -Syu --noconfirm --needed base-devel python-packaging && pacman -Fy
   install: |
     pacman -S --noconfirm --needed "$@"
   resolve: |
@@ -183,6 +327,10 @@ pacman:
         cmd*) re="^usr/bin/$q\$";;
         header*) re="^usr/include/$q\$";;
         soname*) re="^usr/lib/$q\$";;
+        python*) # any case, and - _ . are the same in Python names
+          q=$(printf %s "$n" | sed -E 's/[-_.]+/[-_.]/g;s/[a-zA-Z]/[\l&\u&]/g')
+          re="^usr/lib/python3\.[0-9]+/site-packages/$q-[^/]*\.(dist|egg)-info/(METADATA|PKG-INFO)\$";;
+        perl*) re="^usr/(lib|share)/perl5/([0-9.]+/)?[a-z]+_perl/$(printf %s "$n" | sed 's|::|/|g')\.pm\$";;
       esac
       { pacman -Fxq "$re" || true; } | sed 's|.*/||' | sort -u | sed "s|^|$cap\t|"
     done
@@ -208,21 +356,60 @@ pacman:
       done
     done | sort -u
   pack: |
+    has() { [ -s "/meta/$1" ]; }
     cp -a /stage /tmp/root && cd /tmp/root
+    if has owners; then
+      while IFS=$'\t' read -r mode owner group path; do
+        # Another owner is set after installing, when it exists; until then, no special bits.
+        if [ "$owner:$group" != root:root ]; then mode=$(printf %o $((8#$mode & 8#777))); fi
+        chmod "$mode" ".$path"
+      done < /meta/owners
+    fi
     size=$(du -sb --apparent-size . | cut -f1)
     {
-      printf 'pkgname = %s\npkgbase = %s\nxdata = pkgtype=pkg\npkgver = %s-%s\n' "$NAME" "$NAME" "$VERSION" "$RELEASE"
+      printf 'pkgname = %s\npkgbase = %s\nxdata = pkgtype=pkg\npkgver = %s-%s\n' "$NAME" "$BASE" "$VERSION" "$RELEASE"
       printf 'pkgdesc = %s\nurl = %s\nbuilddate = %s\npackager = %s\n' "$SUMMARY" "$HOMEPAGE" "$(date +%s)" "$MAINTAINER"
       printf 'size = %s\narch = %s\nlicense = %s\n' "$size" "$MACHINE" "$LICENSE"
       if [ -d etc ]; then find etc -type f -printf 'backup = %p\n'; fi
-      cut -f1 /meta/requires | sed 's/^/depend = /'
-      cat /meta/recommends /meta/suggests | sed 's/\t$//;s/\t/: /;s/^/optdepend = /'
+      if has requires; then cut -f1 /meta/requires | sed 's/^/depend = /'; fi
+      for f in recommends suggests; do
+        if has $f; then sed 's/\t$//;s/\t/: /;s/^/optdepend = /' /meta/$f; fi
+      done
     } > .PKGINFO
+    special=(.PKGINFO)
+    if [ -e /meta/hooks ]; then
+      body() { if has "scripts/$1"; then printf '_%s() (\n%s\n)\n' "$1" "$(cat "/meta/scripts/$1")"; fi; }
+      call() { if has "scripts/$1"; then echo "  _$1"; else echo '  :'; fi; }
+      always() { if has services; then awk -F'\t' '$2 == "always" { print $1 }' /meta/services; fi; }
+      {
+        for f in pre_install post_install post_upgrade pre_remove post_remove; do body $f; done
+        echo '_setup() {'; echo '  :'
+        if has users; then echo "  systemd-sysusers $NAME.conf"; fi
+        if has owners; then
+          while IFS=$'\t' read -r mode owner group path; do
+            if [ "$owner:$group" != root:root ]; then echo "  chown '$owner:$group' '$path'; chmod $mode '$path'"; fi
+          done < /meta/owners
+        fi
+        if has tmpfiles; then echo "  systemd-tmpfiles --create $NAME.conf || :"; fi
+        echo '}'
+        echo 'pre_install() {'; call pre_install; echo '}'
+        echo 'post_install() {'; echo '  _setup'; call post_install
+        always | while read -r unit; do echo "  systemctl enable '$unit' || :"; done
+        echo '}'
+        echo 'post_upgrade() {'; echo '  _setup'; call post_upgrade; echo '}'
+        echo 'pre_remove() {'
+        always | while read -r unit; do echo "  systemctl --no-reload disable --now '$unit' || :"; done
+        call pre_remove; echo '}'
+        echo 'post_remove() {'; call post_remove; echo '}'
+      } > .INSTALL
+      bash -n .INSTALL
+      special+=(.INSTALL)
+    fi
     export LC_ALL=C
-    bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' .PKGINFO *
-    bsdtar -cf - .PKGINFO .MTREE * | zstd -q -T0 -12 -o "/out/$NAME-$VERSION-$RELEASE-$MACHINE.pkg.tar.zst"
+    bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' "${special[@]}" *
+    bsdtar -cf - "${special[@]}" .MTREE * | zstd -q -T0 -12 -o "/out/$NAME-$VERSION-$RELEASE-$MACHINE.pkg.tar.zst"
   test: |
-    pacman -Syu --noconfirm && pacman -U --noconfirm "$1"
+    pacman -Syu --noconfirm && pacman -U --noconfirm "$@"
   repo_path: "{machine}"
   index: |
     shopt -s nullglob
@@ -242,19 +429,23 @@ pacman:
     printf '\n[packager]\nSigLevel = Required\nServer = {url}/repo/{release}/$arch\n' | sudo tee -a /etc/pacman.conf > /dev/null
     sudo pacman -Sy
   setup_install: sudo pacman -S packager/{package}
+  exact: "{name}={version}"
+  minimum: "{name}>={version}"
+  python_abi: ["python>={v}", "python<{next}"]
 
 debian:
   inherit: deb
   image: debian:{release}
   suffix: ~deb{release}
   releases: ["12", "13"]
-  arches: [amd64, arm64]
+  arches: [amd64, arm64, armv7, "386"]
 
 ubuntu:
   inherit: debian
   image: ubuntu:{release}
   suffix: ~ubuntu{release}
   releases: ["24.04", "26.04"]
+  arches: [amd64, arm64, armv7]
 
 fedora:
   inherit: rpm
