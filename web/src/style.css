@@ -1,0 +1,9 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@nemanjan00/qrp-shadcdn/theme.css";
+
+@source "../node_modules/@nemanjan00/qrp-shadcdn";
+
+body {
+	@apply bg-background text-foreground antialiased;
+}

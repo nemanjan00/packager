@@ -10,14 +10,13 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -25,16 +24,12 @@ use tokio::sync::Notify;
 use crate::agent::{Harness, risks};
 use crate::builds::{Build, Builds, Request as BuildRequest};
 use crate::manifest::Manifest;
+use crate::pages;
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
 use crate::store::{Conflict, Recipe, Store};
 use crate::target::{Target, native_arch, select};
-use crate::util::sha256;
-
-#[derive(Embed)]
-#[folder = "web/dist"]
-#[allow_missing = true]
-struct Web;
+use crate::util::{push_new, sha256};
 
 pub struct App {
     pub store: Arc<Store>,
@@ -83,7 +78,7 @@ impl App {
         sha256(format!("cookie:{}", self.token).as_bytes())
     }
 
-    fn authorized(&self, h: &HeaderMap) -> bool {
+    pub fn authorized(&self, h: &HeaderMap) -> bool {
         // Comparing hashes hides how much of a guess was right.
         let same = |a: &str, b: &str| sha256(a.as_bytes()) == sha256(b.as_bytes());
         let text = |n| h.get(n).and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or_default();
@@ -94,7 +89,7 @@ impl App {
         text(header::COOKIE).split(';').filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).any(|c| same(c, &cookie))
     }
 
-    fn public_url(&self, h: &HeaderMap) -> String {
+    pub fn public_url(&self, h: &HeaderMap) -> String {
         if !self.url.is_empty() {
             return self.url.trim_end_matches('/').into();
         }
@@ -105,7 +100,8 @@ impl App {
     }
 }
 
-pub fn router(app: Arc<App>) -> Router {
+/// The JSON API, also called in-process to fill pages in.
+pub fn api(app: Arc<App>) -> Router<Arc<App>> {
     let private = Router::new()
         .route("/me", get(me))
         .route("/targets", get(targets))
@@ -124,13 +120,24 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{id}/{action}", post(session_action))
         .route("/repos", get(repos))
         .route("/recheck", post(recheck))
-        .layer(middleware::from_fn_with_state(app.clone(), authenticate));
-    let api = private.route("/login", post(login)).route("/logout", post(logout)).fallback(|| async { not_found("endpoint") });
+        .layer(middleware::from_fn_with_state(app, authenticate));
+    private
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/public/packages", get(catalog))
+        .route("/public/packages/{name}", get(catalog_package))
+        .route("/public/setup", get(catalog_setup))
+        .fallback(|| async { not_found("endpoint") })
+}
+
+pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .nest("/api", api)
+        .nest("/api", api(app.clone()))
         .route("/key.asc", get(key))
         .route("/repo/{*path}", get(repo_file))
-        .fallback(web)
+        .route("/robots.txt", get(pages::robots))
+        .route("/sitemap.xml", get(pages::sitemap))
+        .fallback(pages::page)
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -399,7 +406,7 @@ async fn start_session(State(app): S, Json(q): Json<StartSession>) -> Api {
 
 async fn session(State(app): S, Path(id): Path<String>) -> Api {
     let s = app.harness.get(&id).ok_or_else(|| not_found("session"))?;
-    let risks = risks(&s.base_manifest, &s.manifest);
+    let risks = risks(&s.original_manifest, &s.manifest);
     Ok(Json(json!({"session": s, "risks": risks})))
 }
 
@@ -425,6 +432,69 @@ async fn session_action(State(app): S, Path((id, action)): Path<(String, String)
         _ => return Err(not_found("action")),
     }
     ok()
+}
+
+/// "debian-13" -> "Debian 13"
+fn label(release: &str) -> String {
+    let mut words = release.replacen('-', " ", 1);
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+
+/// What the public may know about a package: only what is in the repositories.
+fn catalog_entry(app: &App, name: &str) -> Option<Value> {
+    let published = app.repo.list();
+    let of_package = |release: &str| published.get(release).into_iter().flatten().filter(|p| p.package == name);
+    let latest = published.values().flatten().filter(|p| p.package == name).max_by_key(|p| p.published_at)?;
+    let m = Manifest::parse(&app.builds.get(&latest.build)?.manifest).ok()?;
+    let mut releases: Vec<Value> = Vec::new();
+    let mut distros: Vec<String> = Vec::new();
+    for t in app.targets.iter() {
+        if releases.iter().any(|r| r["release"] == t.release) {
+            continue;
+        }
+        let files: Vec<&Published> = of_package(&t.release).collect();
+        let Some(first) = files.first() else { continue };
+        let arch = |p: &Published| app.targets.iter().find(|t| t.id == p.target).map(|t| t.arch.clone());
+        let install = t.builder.setup_install.trim().replace("{package}", name);
+        push_new(&mut distros, label(&t.distro));
+        releases.push(json!({
+            "release": t.release, "label": label(&t.release), "install": install, "version": first.version,
+            "arches": files.iter().filter_map(|p| arch(p)).collect::<Vec<_>>(),
+        }));
+    }
+    let platforms: Vec<&str> = releases.iter().filter_map(|r| r["label"].as_str()).collect();
+    Some(json!({
+        "name": m.name, "version": m.version, "summary": m.summary, "description": m.description.trim(), "homepage": m.homepage,
+        "license": m.license, "updated": latest.published_at, "distros": distros.join(", "), "platforms": platforms.join(", "),
+        "releases": releases,
+    }))
+}
+
+async fn catalog(State(app): S) -> Json<Value> {
+    let names: std::collections::BTreeSet<String> = app.repo.list().into_values().flatten().map(|p| p.package).collect();
+    let packages: Vec<Value> = names.iter().filter_map(|n| catalog_entry(&app, n)).collect();
+    Json(json!({"count": packages.len(), "packages": packages}))
+}
+
+async fn catalog_package(State(app): S, Path(name): Path<String>) -> Api {
+    catalog_entry(&app, &name).map(Json).ok_or_else(|| not_found("package"))
+}
+
+/// How to add each repository that has something in it.
+async fn catalog_setup(state: S, h: HeaderMap) -> Json<Value> {
+    let Json(mut v) = repos(state, h).await;
+    let mut out = Vec::new();
+    for r in v["repos"].as_array().into_iter().flatten().filter(|r| r["packages"].as_array().is_some_and(|p| !p.is_empty())) {
+        let release = r["release"].as_str().unwrap_or_default();
+        out.push(json!({"release": release, "label": label(release), "arches": r["arches"], "setup": r["setup"]}));
+    }
+    let platforms: Vec<&str> = out.iter().filter_map(|r| r["label"].as_str()).collect();
+    Json(
+        json!({"fingerprint": v["fingerprint"].take(), "key_url": v["key_url"].take(), "platforms": platforms.join(", "), "repos": out}),
+    )
 }
 
 async fn repos(State(app): S, h: HeaderMap) -> Json<Value> {
@@ -474,19 +544,4 @@ async fn repo_file(State(app): S, Path(path): Path<String>) -> Result<Response, 
         (header::CACHE_CONTROL, "no-cache".to_string()),
     ];
     Ok((headers, body).into_response())
-}
-
-/// The built web app. Unknown paths get index.html, because the app routes itself.
-async fn web(uri: Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    let (name, file) = match Web::get(path) {
-        Some(f) if !path.is_empty() => (path, f),
-        _ => match Web::get("index.html") {
-            Some(f) => ("index.html", f),
-            None => return (StatusCode::NOT_FOUND, "the web UI is not built: run yarn build in web/").into_response(),
-        },
-    };
-    let mime = mime_guess::from_path(name).first_or_octet_stream().to_string();
-    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache.into())], file.data.into_owned()).into_response()
 }

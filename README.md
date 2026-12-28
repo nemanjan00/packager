@@ -9,6 +9,15 @@ and Arch, across distro releases and CPU architectures (amd64 and arm64).
   the YAML, reruns builds, and saves the draft once it passes. Publishing is always up to you.
 - **Repositories** for apt, dnf and pacman, signed with your key and served over HTTP.
 
+![Build page with the state of every target and a live log](docs/screenshots/build.png)
+
+| | |
+|---|---|
+| ![Public package page with install commands](docs/screenshots/catalog-package.png) | ![Tuning session: the agent's steps next to the changes it made](docs/screenshots/tuning-session.png) |
+| The public page of a package | The agent repairing a recipe |
+| ![Manifest editor and target picker](docs/screenshots/package.png) | ![Signed repositories with setup commands](docs/screenshots/repositories.png) |
+| Editing a manifest and starting a build | The signed repositories |
+
 ## Run
 
     cp .env.example .env      # optional: add an LLM key for the harness
@@ -19,7 +28,8 @@ Then open http://localhost:8080 and sign in with the token.
 
 The container needs the Docker socket to start builds. **That socket is equivalent to root on
 the host**, and anyone with the admin token can run build scripts, so keep the port private.
-Only `/repo/` and `/key.asc` are meant for the public; put those behind your HTTPS proxy.
+The public pages, `/repo/` and `/key.asc` need no token. To publish them, put an HTTPS proxy in
+front, set `PACKAGER_URL`, and consider blocking `/admin` and `/api` from outside.
 Building for a foreign architecture needs QEMU's binfmt handlers on the host.
 
 Without Docker Compose:
@@ -73,6 +83,24 @@ target. Otherwise you decide whether to apply it. The review screen points out e
 tests, sources, build steps and comparison rules. Earlier versions are kept in `history/`.
 Check your provider's terms before
 offering this to others: Kimi's coding plan is for personal, interactive use.
+
+## Web pages
+
+`web/routes.json` describes every page once: path, title, description and the API calls that
+fill it. The browser router and the server both read it. The server answers a page request with
+the title, meta tags, a plain HTML version and the data already in place, so search engines see
+content and the app starts without extra requests. Public pages show only what is published.
+
+## Development
+
+    cargo test && cargo clippy
+    (cd web && yarn lint && yarn test && yarn watch)       # UI on :5173, API from :8080
+    test/repos.sh http://127.0.0.1:8080 htop               # installs with apt, dnf and pacman,
+                                                           # and checks tampering is refused
+    (cd web && PACKAGER_TOKEN=... yarn screenshots http://127.0.0.1:8080)
+
+The UI uses [qrp](https://github.com/nemanjan00/qrp) and
+[qrp-shadcdn](https://github.com/nemanjan00/qrp-shadcdn).
 
 ## Keeping packages working
 

@@ -58,7 +58,7 @@ deb:
   pack: |
     arch=$(dpkg --print-architecture)
     cp -a /stage /tmp/root && cd /tmp/root
-    join() { cut -f1 "/meta/$2" | paste -sd, | sed "s/,/, /g;s/^./$1: &/"; }
+    join() { cut -f1 "/meta/$2" | paste -sd, | sed -n "s/,/, /g;s/^./$1: &/p"; }
     size=$(du -sk --apparent-size . | cut -f1)
     find . -type f -printf '%P\0' | sort -z | xargs -0 -r md5sum > /tmp/md5sums
     mkdir DEBIAN && mv /tmp/md5sums DEBIAN/
@@ -165,7 +165,7 @@ rpm:
     repo_gpgcheck=1
     gpgkey={url}/key.asc
     EOF
-  setup_install: sudo dnf install {package}
+  setup_install: sudo dnf install --from-repo=packager {package}
 
 pacman:
   format: pacman
@@ -238,7 +238,7 @@ pacman:
     sudo pacman-key --lsign-key {fingerprint}
     printf '\n[packager]\nSigLevel = Required\nServer = {url}/repo/{release}/$arch\n' | sudo tee -a /etc/pacman.conf > /dev/null
     sudo pacman -Sy
-  setup_install: sudo pacman -S {package}
+  setup_install: sudo pacman -S packager/{package}
 
 debian:
   inherit: deb

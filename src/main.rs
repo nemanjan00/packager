@@ -7,6 +7,7 @@ mod docker;
 mod fetch;
 mod job;
 mod manifest;
+mod pages;
 mod repo;
 mod server;
 mod sign;

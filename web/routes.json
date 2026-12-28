@@ -1,0 +1,34 @@
+{
+	"catalog": {
+		"path": "/",
+		"public": true,
+		"title": "Linux packages for Debian, Ubuntu, Fedora and Arch",
+		"description": "Signed apt, dnf and pacman repositories with {catalog.count} packages, built from one recipe for every distro.",
+		"data": { "catalog": "/public/packages" },
+		"links": { "each": "catalog.packages", "href": "/packages/{name}", "text": "{name} {version}: {summary}" }
+	},
+	"catalogPackage": {
+		"path": "/packages/:name",
+		"public": true,
+		"title": "Install {package.name} {package.version} on {package.distros}",
+		"description": "{package.summary}. Packages of {package.name} {package.version} for {package.platforms}.",
+		"data": { "package": "/public/packages/:name" },
+		"links": { "each": "package.releases", "href": "/setup", "text": "{label}: {install}" }
+	},
+	"setup": {
+		"path": "/setup",
+		"public": true,
+		"title": "Add the package repository",
+		"description": "Commands that add the signed repository to {setup.platforms}.",
+		"data": { "setup": "/public/setup" },
+		"links": { "each": "setup.repos", "href": "/setup", "text": "{label}" }
+	},
+	"packages": { "path": "/admin", "title": "Packages", "data": { "packages": "/packages" } },
+	"package": { "path": "/admin/packages/:name", "title": "{package.name}", "data": { "package": "/packages/:name" } },
+	"builds": { "path": "/admin/builds", "title": "Builds", "data": { "builds": "/builds" } },
+	"build": { "path": "/admin/builds/:id", "title": "{build.package} {build.version} build", "data": { "build": "/builds/:id" } },
+	"sessions": { "path": "/admin/tuning", "title": "Tuning", "data": { "sessions": "/sessions" } },
+	"session": { "path": "/admin/tuning/:id", "title": "Tuning {session.session.package}", "data": { "session": "/sessions/:id" } },
+	"repos": { "path": "/admin/repos", "title": "Repositories", "data": { "repos": "/repos" } },
+	"overrides": { "path": "/admin/overrides", "title": "Overrides", "data": { "overrides": "/overrides" } }
+}

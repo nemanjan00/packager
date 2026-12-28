@@ -143,6 +143,11 @@ pub struct Session {
     pub overrides: String,
     pub base_manifest: String,
     pub base_overrides: String,
+    /// What the session began with; the base moves when a draft is saved.
+    #[serde(default)]
+    pub original_manifest: String,
+    #[serde(default)]
+    pub original_overrides: String,
     pub builds: Vec<String>,
     pub summary: String,
     pub needs_human: String,
@@ -353,6 +358,8 @@ impl Harness {
             overrides: String::new(),
             base_manifest: String::new(),
             base_overrides: String::new(),
+            original_manifest: String::new(),
+            original_overrides: String::new(),
             ..s.clone()
         };
         sessions.values().rev().map(slim).collect()
@@ -416,6 +423,8 @@ impl Harness {
             tokens: 0,
             manifest: recipe.manifest.clone(),
             overrides: recipe.overrides.clone(),
+            original_manifest: recipe.manifest.clone(),
+            original_overrides: recipe.overrides.clone(),
             base_manifest: recipe.manifest,
             base_overrides: recipe.overrides,
             builds: vec![],

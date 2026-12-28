@@ -1,0 +1,15 @@
+.env
+.env.*
+.git
+.claude
+.mcp.json
+data
+dist
+stage
+target
+.packager
+node_modules
+web/node_modules
+web/dist
+docs
+test
