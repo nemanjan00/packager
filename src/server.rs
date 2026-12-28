@@ -23,11 +23,11 @@ use tokio::sync::Notify;
 
 use crate::agent::{Harness, risks};
 use crate::builds::{Build, Builds, Request as BuildRequest};
-use crate::manifest::Manifest;
+use crate::manifest::{Files, MAX_FILES, Manifest};
 use crate::pages;
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
-use crate::store::{Conflict, Recipe, Store};
+use crate::store::{Conflict, Store};
 use crate::target::{Target, native_arch, select};
 use crate::util::{push_new, sha256};
 
@@ -107,6 +107,7 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/targets", get(targets))
         .route("/packages", get(packages))
         .route("/packages/{name}", get(package).put(save_package))
+        .route("/packages/{name}/files/{file}", axum::routing::put(save_file).delete(delete_file))
         .route("/overrides", get(overrides).put(save_overrides))
         .route("/builds", get(builds).post(start_build))
         .route("/builds/{id}", get(build))
@@ -128,6 +129,8 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/public/packages/{name}", get(catalog_package))
         .route("/public/setup", get(catalog_setup))
         .fallback(|| async { not_found("endpoint") })
+        // Base64 makes files a third larger.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_FILES / 2 * 3))
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -207,6 +210,8 @@ struct PackageView {
     last_build: Option<Build>,
     published: Vec<Published>,
     manifest: String,
+    /// Name -> base64 content.
+    files: Files,
 }
 
 fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
@@ -225,6 +230,7 @@ fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
         last_build: app.builds.list(Some(name)).into_iter().find(|b| b.session.is_none()),
         published,
         manifest,
+        files: app.store.files(name)?,
     })
 }
 
@@ -233,6 +239,7 @@ async fn packages(State(app): S) -> Api<Vec<PackageView>> {
     let views = names.iter().map(|n| {
         let mut v = package_view(&app, n)?;
         v.manifest.clear();
+        v.files.clear();
         Ok(v)
     });
     Ok(Json(views.collect::<Result<_, ApiError>>()?))
@@ -251,6 +258,22 @@ struct Save {
 
 async fn save_package(State(app): S, Path(name): Path<String>, Json(q): Json<Save>) -> Api {
     app.store.save_manifest(&name, &q.base, &q.text)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct SaveFile {
+    /// base64
+    content: String,
+}
+
+async fn save_file(State(app): S, Path((name, file)): Path<(String, String)>, Json(q): Json<SaveFile>) -> Api {
+    app.store.save_file(&name, &file, Some(&q.content))?;
+    ok()
+}
+
+async fn delete_file(State(app): S, Path((name, file)): Path<(String, String)>) -> Api {
+    app.store.save_file(&name, &file, None)?;
     ok()
 }
 
@@ -311,7 +334,7 @@ async fn rerun(State(app): S, Path(id): Path<String>, Json(q): Json<Rerun>) -> A
     if !b.status.done() {
         return Err(anyhow!("the build is still running").into());
     }
-    let old = Recipe { manifest: b.manifest.clone(), overrides: b.overrides.clone() };
+    let old = b.recipe();
     let recipe = if b.session.is_some() { old.clone() } else { app.store.recipe(&b.package)? };
     let names: Vec<String> = b.targets.iter().map(|t| t.id.clone()).collect();
     let keep = (q.failed && b.published_at.is_none() && recipe == old).then(|| b.clone());
@@ -406,7 +429,7 @@ async fn start_session(State(app): S, Json(q): Json<StartSession>) -> Api {
 
 async fn session(State(app): S, Path(id): Path<String>) -> Api {
     let s = app.harness.get(&id).ok_or_else(|| not_found("session"))?;
-    let risks = risks(&s.original_manifest, &s.manifest);
+    let risks = risks(&s.original(), &s.draft());
     Ok(Json(json!({"session": s, "risks": risks})))
 }
 

@@ -10,6 +10,7 @@ import { DiffView } from "@/components/diff-view/index.js";
 import { Loaded, Page, live } from "@/components/page/index.js";
 import { StatusBadge } from "@/components/status-badge/index.js";
 import { showError } from "@/utils/errors/index.js";
+import { decodeText } from "@/utils/base64/index.js";
 
 const SPEECH = { user: "You", assistant: "Agent" };
 
@@ -44,6 +45,23 @@ const Transcript = (session) => {
 	return scroller;
 };
 
+const changedFiles = (session) => {
+	const names = Object.keys({ ...session.original_files, ...session.files });
+	return names.filter((name) => session.original_files[name] !== session.files[name]).sort();
+};
+
+const fileText = (content) => {
+	if(content === undefined) {
+		return "";
+	}
+	const text = decodeText(content);
+	return text === null ? "(binary file)" : text;
+};
+
+const FileDiffs = (session) => list(() => changedFiles(session()), (name) => name, (name) => el("div", { class: "flex flex-col gap-3" },
+	el("p", { class: "font-mono text-xs text-muted-foreground" }, "files/" + name),
+	DiffView(() => fileText(session().original_files[name]), () => fileText(session().files[name]))));
+
 const Composer = (id, data) => {
 	const form = state({ text: "", busy: false });
 	const onsubmit = (event) => {
@@ -76,7 +94,8 @@ export const SessionPage = (id) => {
 	const data = live(() => api.getSession(id));
 	const session = () => data.data.session;
 	const is = (status) => Boolean(data.data) && session().status === status;
-	const changed = () => session().manifest !== session().base_manifest || session().overrides !== session().base_overrides;
+	const changed = () => session().manifest !== session().base_manifest || session().overrides !== session().base_overrides
+		|| JSON.stringify(session().files) !== JSON.stringify(session().base_files);
 	const act = (action, message) => api.sessionAction(id, action)
 		.then(() => {
 			toast.success(message);
@@ -105,7 +124,8 @@ export const SessionPage = (id) => {
 					el("p", { class: "font-mono text-xs text-muted-foreground" }, "package.yaml"),
 					DiffView(() => session().original_manifest, () => session().manifest),
 					el("p", { class: "font-mono text-xs text-muted-foreground" }, "overrides.yaml"),
-					DiffView(() => session().original_overrides, () => session().overrides))),
+					DiffView(() => session().original_overrides, () => session().overrides),
+					FileDiffs(session))),
 			Card(CardHeader(CardTitle("Test builds")),
 				CardContent({ class: "flex flex-col gap-1 text-sm" }, list(() => session().builds, (build) => build,
 					(build) => el("a", { class: "font-mono text-xs hover:underline", href: "/admin/builds/" + build }, build)),

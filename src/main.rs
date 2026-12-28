@@ -78,6 +78,9 @@ struct ServeArgs {
     /// Hours between checks of the published packages, 0 for never
     #[arg(long, default_value_t = 24, env = "PACKAGER_CHECK_HOURS")]
     check_hours: u64,
+    /// Maintainer that imported packages get
+    #[arg(long, default_value = "Packager Prototype <packager@localhost>", env = "PACKAGER_MAINTAINER")]
+    maintainer: String,
     #[arg(long, default_value = "https://api.kimi.ai/coding/v1", env = "PACKAGER_LLM_URL")]
     llm_url: String,
     #[arg(long, default_value = "k3.2-flash", env = "PACKAGER_LLM_MODEL")]
@@ -119,6 +122,8 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     let manifest = Arc::new(manifest::Manifest::parse(&manifest)?);
     let overrides = if a.overrides.exists() { std::fs::read_to_string(&a.overrides)? } else { String::new() };
     let overrides = Arc::new(manifest::parse_overrides(&overrides)?);
+    let files = Arc::new(store::read_files(a.manifest.parent().unwrap_or(".".as_ref()))?);
+    manifest.check_files(&files, &all.iter().flat_map(|t| t.scopes()).collect::<Vec<_>>())?;
     let targets = select(all, &a.targets, &a.arch)?;
     let work = PathBuf::from(".packager");
     let source = fetch::source(&work, &manifest.source).await?;
@@ -135,6 +140,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
         jobs.push(job::Job {
             manifest: manifest.clone(),
             overrides: overrides.clone(),
+            files: files.clone(),
             target: t.clone(),
             source: source.clone(),
             rebuild: 0,
@@ -205,7 +211,7 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
     let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
     let builds = builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), parallel)?;
     let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
-    let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm)?;
+    let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm, a.maintainer)?;
     let app =
         Arc::new(server::App { store, builds, repo, signer, harness, targets, token, url: a.url, recheck: Default::default() });
     tokio::spawn(maintain(app.clone(), a.check_hours));

@@ -92,6 +92,11 @@ impl Target {
         self.names().into_iter().chain(self.parents.iter().map(String::as_str))
     }
 
+    /// Whether an `only:` list includes this target; an empty one includes all.
+    pub fn is_in(&self, only: &[String]) -> bool {
+        only.is_empty() || self.scopes().any(|s| only.iter().any(|o| o == s))
+    }
+
     pub fn lookup<'o>(&self, o: &'o Overrides, c: &Capability) -> Option<&'o str> {
         let key = c.to_string();
         self.scopes().find_map(|s| o.get(s)?.get(&key)).map(String::as_str)

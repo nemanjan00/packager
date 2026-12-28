@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
 use object::Object;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::docker::{Docker, Run};
-use crate::manifest::{BuildSteps, Capability, Manifest, Overrides, PACKAGE, RuntimeDep};
+use crate::manifest::{BuildSteps, Capability, Files, Manifest, Overrides, PACKAGE, RuntimeDep};
 use crate::sign::Signer;
 use crate::target::Target;
 use crate::util::{push_new, shell_quote, write_file};
@@ -35,6 +36,7 @@ pub struct BuildResult {
 pub struct Job {
     pub manifest: Arc<Manifest>,
     pub overrides: Arc<Overrides>,
+    pub files: Arc<Files>,
     pub target: Target,
     pub source: PathBuf,
     /// How often this version was already published for the target.
@@ -178,9 +180,20 @@ exit $rc"##;
         }
         std::fs::create_dir_all(stage.parent().context("stage has a parent")?)?;
         let m = &self.manifest;
+        let t = &self.target;
+        let files = self.dir.join("stage").join(format!("{}.files", t.id));
+        std::fs::create_dir_all(&files)?;
+        for (name, content) in self.files.iter() {
+            let content = base64::engine::general_purpose::STANDARD.decode(content).with_context(|| name.clone())?;
+            write_file(&files.join(name), &content, 0o644)?;
+        }
         let mut script = String::from(
-            "mkdir /tmp/build /tmp/stage && cd /tmp/build && tar xf /source --strip-components=1\nexport HOME=/tmp DESTDIR=/tmp/stage\nset +u\n",
+            "mkdir /tmp/build /tmp/stage && cd /tmp/build && tar xf /source --strip-components=1\nexport HOME=/tmp DESTDIR=/tmp/stage FILES=/files\n",
         );
+        for p in m.patches.iter().filter(|p| t.is_in(&p.only)) {
+            script += &format!("echo {0}\npatch -p1 --no-backup-if-mismatch < /files/{0}\n", p.file);
+        }
+        script += "set +u\n";
         script += &self.target.builder.env;
         script += "\nset -u\n";
         let mut args = Vec::new();
@@ -195,6 +208,10 @@ make install
             }
             // In a subshell, so it cannot change directory or options for what follows.
             BuildSteps::Script { script: s } => script += &format!("(\n{s}\n)\n"),
+        }
+        for f in m.files.iter().filter(|f| t.is_in(&f.only)) {
+            let mode = if f.executable { "755" } else { "644" };
+            script += &format!("install -Dm{mode} /files/{} /tmp/stage{}\n", f.from, f.to);
         }
         script += "mkdir -p /tmp/stage/.licenses /tmp/stage/.docs\n";
         for (files, dir) in [(&m.license_files, ".licenses"), (&m.docs, ".docs")] {
@@ -222,7 +239,7 @@ make install
                     image,
                     script: &script,
                     opts,
-                    copy_in: vec![(self.source.clone(), "/source".into())],
+                    copy_in: vec![(self.source.clone(), "/source".into()), (files, "/files".into())],
                     copy_out: vec![("/tmp/stage".into(), stage)],
                     args,
                 },
@@ -266,9 +283,13 @@ make install
             } else if !e.file_type().is_symlink() {
                 bail!("{dest}: unsupported file type");
             }
+            // Meant to differ between distros, so not a sign of a lost feature.
+            if self.manifest.files.iter().any(|f| f.to == dest && !f.only.is_empty()) {
+                continue;
+            }
             res.files.push(LIBDIR.replace(&dest, "$$LIBDIR/").into_owned());
         }
-        if res.files.is_empty() {
+        if WalkDir::new(&root).into_iter().flatten().all(|e| e.file_type().is_dir()) {
             bail!("the build installed no files");
         }
         for (from, dir) in [(".licenses", self.target.builder.license_dir.as_str()), (".docs", "/usr/share/doc")] {

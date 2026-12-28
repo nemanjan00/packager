@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,7 @@ use crate::builds::{Build, Builds, Request, Status};
 use crate::docker::{Docker, Run};
 use crate::fetch;
 use crate::job::find_packages;
-use crate::manifest::{Capability, Manifest, NAME, PACKAGE, edit_override};
+use crate::manifest::{Capability, FILE, Files, Manifest, NAME, PACKAGE, edit_override, parse_overrides};
 use crate::store::{Recipe, Store};
 use crate::target::{Target, ids, prefer_native, select};
 use crate::util::{clip, lock, random_id, sha256, write_file};
@@ -148,6 +150,12 @@ pub struct Session {
     pub original_manifest: String,
     #[serde(default)]
     pub original_overrides: String,
+    #[serde(default)]
+    pub files: Files,
+    #[serde(default)]
+    pub base_files: Files,
+    #[serde(default)]
+    pub original_files: Files,
     pub builds: Vec<String>,
     pub summary: String,
     pub needs_human: String,
@@ -164,8 +172,21 @@ impl Session {
         self.events.push(Event { time: Utc::now(), kind: kind.into(), name: name.into(), text: text.into() });
     }
 
-    fn draft(&self) -> Recipe {
-        Recipe { manifest: self.manifest.clone(), overrides: self.overrides.clone() }
+    pub fn draft(&self) -> Recipe {
+        Recipe { manifest: self.manifest.clone(), overrides: self.overrides.clone(), files: self.files.clone() }
+    }
+
+    /// The saved recipe the draft would replace.
+    fn base(&self) -> Recipe {
+        Recipe { manifest: self.base_manifest.clone(), overrides: self.base_overrides.clone(), files: self.base_files.clone() }
+    }
+
+    pub fn original(&self) -> Recipe {
+        Recipe {
+            manifest: self.original_manifest.clone(),
+            overrides: self.original_overrides.clone(),
+            files: self.original_files.clone(),
+        }
     }
 }
 
@@ -174,6 +195,7 @@ pub struct Harness {
     store: Arc<Store>,
     builds: Arc<Builds>,
     pub llm: Llm,
+    maintainer: String,
     sessions: Mutex<BTreeMap<String, Session>>,
     running: Mutex<HashMap<String, CancellationToken>>,
 }
@@ -193,6 +215,9 @@ Manifest fields:
   name, version (quote it if it looks like a number), release (integer), summary (one line), description, section, homepage, license, maintainer
   source: {url, sha256}
   license_files, docs: paths inside the source tree
+  patches: list of file names, applied with patch -p1 before the build; {file: name, only: [scopes]} limits one to some distros
+  files: list of {from: file name, to: /usr/... path, executable: true, only: [scopes]}, for things upstream does not ship, such as a desktop entry or icon
+    Create the files themselves with write_file. A build script can also read them from $FILES
   build_requires: capabilities only: pkgconfig(x), cmd(x), header(x.h). Never distro package names
   build: {system: autotools, configure: [flags]} or {system: script, script: "shell"}
     A script starts in the unpacked source. DESTDIR, LIBDIR, JOBS, NAME, VERSION and compiler flags are set. It must install into $DESTDIR with prefix /usr.
@@ -204,6 +229,7 @@ Overrides map a capability to a package name for one scope: a distro (ubuntu als
 
 Rules:
 - Read before you change. Use the source tree to find out what the software needs; do not guess.
+- Overrides are shared by all packages. Leave entries alone that you did not add, even if this package does not need them.
 - Fix the cause. Never make a build pass by dropping a feature, weakening a test, skipping a target or hiding a difference, unless the source shows that it is right; say so plainly in your summary.
 - Test on one or two targets of different families first, then on all targets the goal asks for.
 - equivalent_libs is only for the same library that distros split or name differently.
@@ -229,6 +255,14 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
         &["scope", "capability", "package"],
         &[],
     ),
+    ("read_file", "Read a text file kept next to the manifest, such as a patch or a desktop file.", &["name"], &[]),
+    (
+        "write_file",
+        "Create or replace a text file next to the manifest. It is only used if patches or files in the manifest mention it.",
+        &["name", "content"],
+        &[],
+    ),
+    ("delete_file", "Delete a file kept next to the manifest.", &["name"], &[]),
     (
         "find_package",
         "Look up which package provides a capability, pkgconfig(x), cmd(x), header(x.h) or soname(libx.so.1), in every distro release.",
@@ -324,7 +358,7 @@ fn message(role: &str, content: &str) -> Value {
 }
 
 impl Harness {
-    pub fn open(dir: PathBuf, store: Arc<Store>, builds: Arc<Builds>, llm: Llm) -> Result<Arc<Self>> {
+    pub fn open(dir: PathBuf, store: Arc<Store>, builds: Arc<Builds>, llm: Llm, maintainer: String) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let mut sessions = BTreeMap::new();
         for e in std::fs::read_dir(&dir)? {
@@ -340,7 +374,7 @@ impl Harness {
             }
             sessions.insert(s.id.clone(), s);
         }
-        Ok(Arc::new(Self { dir, store, builds, llm, sessions: Mutex::new(sessions), running: Default::default() }))
+        Ok(Arc::new(Self { dir, store, builds, llm, maintainer, sessions: Mutex::new(sessions), running: Default::default() }))
     }
 
     pub fn get(&self, id: &str) -> Option<Session> {
@@ -360,6 +394,9 @@ impl Harness {
             base_overrides: String::new(),
             original_manifest: String::new(),
             original_overrides: String::new(),
+            files: Files::new(),
+            base_files: Files::new(),
+            original_files: Files::new(),
             ..s.clone()
         };
         sessions.values().rev().map(slim).collect()
@@ -398,12 +435,13 @@ impl Harness {
             bail!("{name} already exists, tune it instead");
         }
         let mut first = format!(
-            "Create a new manifest for the package {name}.\nStart from get_recipe. Use the latest stable upstream release tarball; fetch_source gives its sha256. Read the source for optional features, dlopen and external commands. Write meaningful tests, then build."
+            "Create a new manifest for the package {name}.\nStart from get_recipe. Use the latest stable upstream release tarball; fetch_source gives its sha256. Read the source for optional features, dlopen and external commands. Write meaningful tests, then build.\nMaintainer: {}",
+            self.maintainer
         );
         if !notes.trim().is_empty() {
             write!(first, "\nNotes from the user: {}", notes.trim())?;
         }
-        let recipe = Recipe { manifest: String::new(), overrides: self.store.overrides()? };
+        let recipe = Recipe { overrides: self.store.overrides()?, ..Default::default() };
         self.start(name, "import", notes.trim(), recipe, &first)
     }
 
@@ -425,6 +463,9 @@ impl Harness {
             overrides: recipe.overrides.clone(),
             original_manifest: recipe.manifest.clone(),
             original_overrides: recipe.overrides.clone(),
+            files: recipe.files.clone(),
+            base_files: recipe.files.clone(),
+            original_files: recipe.files,
             base_manifest: recipe.manifest,
             base_overrides: recipe.overrides,
             builds: vec![],
@@ -471,7 +512,7 @@ impl Harness {
                     s.event("error", "", e);
                 }
                 close_open_calls(&mut s.messages);
-                let clean = s.manifest == s.base_manifest && s.overrides == s.base_overrides;
+                let clean = s.draft() == s.base();
                 s.status = if s.saved && clean { Phase::Applied } else { Phase::Review };
             });
             if let Err(e) = end {
@@ -535,7 +576,25 @@ impl Harness {
         let s = self.get(id).context("session")?;
         let saved = || Ok("saved".to_string());
         match name {
-            "read_draft" => Ok(format!("# package.yaml\n{}\n# overrides.yaml\n{}", s.manifest, s.overrides)),
+            "read_draft" => {
+                let names: Vec<&str> = s.files.keys().map(String::as_str).collect();
+                Ok(format!("# package.yaml\n{}\n# overrides.yaml\n{}\n# files: {}", s.manifest, s.overrides, names.join(", ")))
+            }
+            "read_file" => {
+                let c = s.files.get(&a.name).ok_or_else(|| anyhow!("no file {:?}", a.name))?;
+                String::from_utf8(STANDARD.decode(c)?).map_err(|_| anyhow!("{} is a binary file", a.name))
+            }
+            "write_file" => {
+                if !FILE.is_match(&a.name) {
+                    bail!("bad file name {:?}: use letters, digits and . _ + -", a.name);
+                }
+                self.edit(id, |s| s.files.insert(a.name, STANDARD.encode(&a.content)))?;
+                saved()
+            }
+            "delete_file" => {
+                self.edit(id, |s| s.files.remove(&a.name))?.ok_or_else(|| anyhow!("no such file"))?;
+                Ok("deleted".into())
+            }
             "write_manifest" => {
                 self.set_manifest(&s, a.content)?;
                 saved()
@@ -556,6 +615,7 @@ impl Harness {
                 if !a.package.is_empty() && !PACKAGE.is_match(&a.package) {
                     bail!("bad package name {:?}", a.package);
                 }
+                self.check_shared_override(&s, &a.scope, &a.capability)?;
                 let next =
                     edit_override(&s.overrides, &a.scope, &a.capability, Some(a.package.as_str()).filter(|p| !p.is_empty()))?;
                 self.edit(id, |s| s.overrides = next)?;
@@ -621,15 +681,34 @@ impl Harness {
         self.edit(&s.id, |s| s.manifest = text)
     }
 
+    /// Overrides are shared: what looks unused here can be what another package needs.
+    fn check_shared_override(&self, s: &Session, scope: &str, capability: &str) -> Result<()> {
+        let saved = parse_overrides(&self.store.overrides()?)?;
+        if saved.get(scope).and_then(|m| m.get(capability)).is_none() {
+            return Ok(());
+        }
+        let mut users = Vec::new();
+        for name in self.store.names()?.into_iter().filter(|n| *n != s.package) {
+            if self.store.manifest(&name)?.is_some_and(|m| m.contains(capability)) {
+                users.push(name);
+            }
+        }
+        if !users.is_empty() {
+            bail!(
+                "other packages use this override ({}), so it must stay; use a narrower scope if this package needs something else",
+                users.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     fn save_draft(&self, s: &Session) -> Result<()> {
         let draft = s.draft();
         let proven = |t: &Target| {
-            s.builds.iter().filter_map(|b| self.builds.get(b)).any(|b| {
-                b.status == Status::Passed
-                    && b.manifest == draft.manifest
-                    && b.overrides == draft.overrides
-                    && b.targets.iter().any(|x| x.id == t.id)
-            })
+            s.builds
+                .iter()
+                .filter_map(|b| self.builds.get(b))
+                .any(|b| b.status == Status::Passed && b.recipe() == draft && b.targets.iter().any(|x| x.id == t.id))
         };
         let missing: Vec<&str> = self
             .builds
@@ -641,11 +720,11 @@ impl Harness {
         if !missing.is_empty() {
             bail!("this exact draft has not passed a build on: {}", missing.join(", "));
         }
-        let base = Recipe { manifest: s.base_manifest.clone(), overrides: s.base_overrides.clone() };
-        self.store.apply(&s.package, &base, &draft)?;
+        self.store.apply(&s.package, &s.base(), &draft)?;
         self.edit(&s.id, |s| {
             s.base_manifest = s.manifest.clone();
             s.base_overrides = s.overrides.clone();
+            s.base_files = s.files.clone();
             s.saved = true;
         })
     }
@@ -729,8 +808,7 @@ impl Harness {
             if s.status != Phase::Review {
                 bail!("only a session waiting for review can be applied");
             }
-            let base = Recipe { manifest: s.base_manifest.clone(), overrides: s.base_overrides.clone() };
-            self.store.apply(&s.package, &base, &s.draft())?;
+            self.store.apply(&s.package, &s.base(), &s.draft())?;
             s.status = Phase::Applied;
             Ok(())
         })?
@@ -777,28 +855,41 @@ fn describe(b: &Build) -> String {
 }
 
 /// Edits a reviewer has to look at, because they can hide a problem instead of fixing it.
-pub fn risks(base: &str, draft: &str) -> Vec<String> {
+pub fn risks(base: &Recipe, draft: &Recipe) -> Vec<String> {
     if base == draft {
         return vec![];
     }
-    let new = match Manifest::parse(draft) {
+    let mut out = Vec::new();
+    let (before, after) =
+        (parse_overrides(&base.overrides).unwrap_or_default(), parse_overrides(&draft.overrides).unwrap_or_default());
+    let kept = |scope: &String, c: &String, p: &String| after.get(scope).and_then(|m| m.get(c)) == Some(p);
+    if before.iter().any(|(scope, m)| m.iter().any(|(c, p)| !kept(scope, c, p))) {
+        out.push("Existing overrides were changed or removed, which can break other packages".to_string());
+    }
+    let new = match Manifest::parse(&draft.manifest) {
         Ok(m) => m,
-        Err(e) => return vec![format!("The draft is not valid: {e}")],
+        Err(e) => {
+            out.push(format!("The draft is not valid: {e}"));
+            return out;
+        }
     };
-    let Ok(old) = Manifest::parse(base) else {
-        return vec!["New package: check the source URL, the build steps and the tests".into()];
+    let Ok(old) = Manifest::parse(&base.manifest) else {
+        out.push("New package: check the source URL, the build steps and the tests".into());
+        return out;
     };
-    [
+    let changed = [
         (old.source != new.source, "The source URL or hash changed"),
         (old.test != new.test, "The tests changed"),
         (old.compare != new.compare, "The comparison rules changed"),
         (old.build != new.build, "The build steps or configure flags changed"),
         (old.runtime != new.runtime, "The runtime dependencies changed"),
+        (old.patches != new.patches || old.files != new.files || base.files != draft.files, "Patches or extra files changed"),
     ]
     .into_iter()
     .filter(|(changed, _)| *changed)
-    .map(|(_, m)| m.into())
-    .collect()
+    .map(|(_, m)| m.to_string());
+    out.extend(changed);
+    out
 }
 
 async fn get_recipe(name: &str) -> Result<String> {
@@ -862,6 +953,10 @@ mod tests {
     #[test]
     fn risky_edits_are_named() {
         let base = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
+        let risks = |a: &str, b: &str| {
+            let recipe = |m: &str| Recipe { manifest: m.into(), ..Default::default() };
+            risks(&recipe(a), &recipe(b))
+        };
         let hits = |from: &str, to: &str| {
             assert!(base.contains(from), "{from}");
             risks(&base, &base.replace(from, to))
@@ -871,6 +966,11 @@ mod tests {
         assert_eq!(hits("grep -F 3.8a", "true"), ["The tests changed"]);
         assert_eq!(hits(", --enable-sixel", ""), ["The build steps or configure flags changed"]);
         assert_eq!(risks("", &base).len(), 1);
+        let with = |o: &str| Recipe { manifest: base.clone(), overrides: o.into(), ..Default::default() };
+        let shared = "debian:\n  cmd(bison): bison\n";
+        let warned = |to: &str| super::risks(&with(shared), &with(to)).iter().any(|r| r.contains("overrides"));
+        assert!(warned("{}\n") && warned("debian:\n  cmd(bison): other\n"));
+        assert!(!warned("arch:\n  cmd(x): x\ndebian:\n  cmd(bison): bison\n"));
     }
 
     #[test]
@@ -897,6 +997,10 @@ mod tests {
     fn every_tool_has_a_schema() {
         let d = tool_definitions();
         assert_eq!(d.as_array().unwrap().len(), TOOLS.len());
-        assert_eq!(d[11]["function"]["parameters"]["properties"]["targets"]["type"], "array");
+        assert_eq!(
+            d.as_array().unwrap().iter().find(|t| t["function"]["name"] == "run_build").unwrap()["function"]["parameters"]["properties"]
+                ["targets"]["type"],
+            "array"
+        );
     }
 }

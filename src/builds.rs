@@ -15,7 +15,7 @@ use crate::compare;
 use crate::docker::{Docker, Log};
 use crate::fetch;
 use crate::job::{BuildResult, Job};
-use crate::manifest::{Manifest, parse_overrides};
+use crate::manifest::{Files, Manifest, parse_overrides};
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
 use crate::store::Recipe;
@@ -72,6 +72,14 @@ pub struct Build {
     pub targets: Vec<TargetState>,
     pub manifest: String,
     pub overrides: String,
+    #[serde(default)]
+    pub files: Files,
+}
+
+impl Build {
+    pub fn recipe(&self) -> Recipe {
+        Recipe { manifest: self.manifest.clone(), overrides: self.overrides.clone(), files: self.files.clone() }
+    }
 }
 
 pub struct Request {
@@ -157,6 +165,7 @@ impl Builds {
                 let mut b = b.clone();
                 b.manifest.clear();
                 b.overrides.clear();
+                b.files.clear();
                 b.targets.iter_mut().for_each(|t| t.result = None);
                 b
             })
@@ -189,6 +198,8 @@ impl Builds {
     pub fn start(self: &Arc<Self>, r: Request) -> Result<Build> {
         let manifest = Arc::new(Manifest::parse(&r.recipe.manifest)?);
         let overrides = Arc::new(parse_overrides(&r.recipe.overrides)?);
+        let scopes: Vec<&str> = self.targets.iter().flat_map(|t| t.scopes()).collect();
+        manifest.check_files(&r.recipe.files, &scopes)?;
         if r.targets.is_empty() {
             bail!("no targets selected");
         }
@@ -236,6 +247,7 @@ impl Builds {
             targets,
             manifest: r.recipe.manifest,
             overrides: r.recipe.overrides,
+            files: r.recipe.files,
         };
         self.save(&b)?;
         lock(&self.all).insert(id.clone(), b.clone());
@@ -338,7 +350,9 @@ impl Builds {
                 return;
             }
         };
-        let rebuild = self.get(id).and_then(|b| b.targets.into_iter().find(|s| s.id == t.id)).map_or(0, |s| s.rebuild);
+        let Some(b) = self.get(id) else { return };
+        let rebuild = b.targets.iter().find(|s| s.id == t.id).map_or(0, |s| s.rebuild);
+        let files = b.files;
         self.update_target(id, &t.id, |s| {
             s.status = Status::Running;
             s.started = Some(Utc::now());
@@ -349,6 +363,7 @@ impl Builds {
             let job = Job {
                 manifest,
                 overrides,
+                files: Arc::new(files),
                 target: t.clone(),
                 source,
                 rebuild,
@@ -465,7 +480,7 @@ impl Builds {
         }
         for (_, (b, targets)) in broken {
             self.start(Request {
-                recipe: Recipe { manifest: b.manifest, overrides: b.overrides },
+                recipe: b.recipe(),
                 targets,
                 reason: "the published package stopped working".into(),
                 session: None,
@@ -482,6 +497,7 @@ impl Builds {
         let job = Job {
             manifest: Arc::new(Manifest::parse(&b.manifest)?),
             overrides: Default::default(),
+            files: Default::default(),
             target: t.clone(),
             source: PathBuf::new(),
             rebuild: 0,

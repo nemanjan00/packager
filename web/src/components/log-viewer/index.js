@@ -2,6 +2,7 @@ import { el, onDispose, state, when } from "@nemanjan00/qrp";
 import { stickToBottom } from "@nemanjan00/qrp/behaviors/stick-to-bottom";
 import { Button } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
+import { decodeBytes } from "@/utils/base64/index.js";
 
 const STAGE = /^=== (.+) ===$/;
 const PROBLEM = /\b(error|fatal|failed|not found|undefined reference)\b/i;
@@ -22,7 +23,7 @@ const Line = (raw) => {
 	return el("div", { class: lineClass(text) }, text || "\u00a0");
 };
 
-const bytes = (base64) => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+
 
 /** Follows one target's log until the target is finished. */
 export const LogViewer = (build, target) => {
@@ -38,7 +39,7 @@ export const LogViewer = (build, target) => {
 	let rest = "";
 
 	source.onmessage = (event) => {
-		const parts = (rest + decoder.decode(bytes(event.data), { stream: true })).split("\n");
+		const parts = (rest + decoder.decode(decodeBytes(event.data), { stream: true })).split("\n");
 		rest = parts.pop();
 		lines.append(...parts.map(Line));
 		status.empty = false;

@@ -37,6 +37,10 @@ const api = {
 	getPackage: (name) => get(path("packages", name)),
 	savePackage: (name, base, text) => client.put(path("packages", name), { base, text }),
 
+	/** @param {string} content base64 */
+	saveFile: (name, file, content) => client.put(path("packages", name, "files", file), { content }),
+	deleteFile: (name, file) => client.delete(path("packages", name, "files", file)),
+
 	getOverrides: () => get("/overrides"),
 	saveOverrides: (base, text) => client.put("/overrides", { base, text }),
 

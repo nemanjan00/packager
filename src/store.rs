@@ -3,15 +3,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use rust_embed::Embed;
 
-use crate::manifest::{Manifest, NAME, parse_overrides};
+use crate::manifest::{FILE, Files, Manifest, NAME, parse_overrides};
 use crate::util::{lock, write_file};
 
 #[derive(Embed)]
 #[folder = "."]
-#[include = "packages/*/package.yaml"]
+#[include = "packages/*/*"]
+#[include = "packages/*/files/*"]
 #[include = "overrides.yaml"]
 struct Seed;
 
@@ -20,11 +23,28 @@ pub struct Store {
     write: Mutex<()>,
 }
 
-/// A manifest and the overrides, as one consistent pair.
-#[derive(Debug, Clone, PartialEq)]
+/// Everything a build depends on, as one consistent set.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Recipe {
     pub manifest: String,
     pub overrides: String,
+    pub files: Files,
+}
+
+/// Reads the `files` directory next to a manifest.
+pub fn read_files(package: &Path) -> Result<Files> {
+    let dir = package.join("files");
+    let mut out = Files::new();
+    if dir.exists() {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let name = e.file_name().into_string().map_err(|n| anyhow!("file name is not UTF-8: {n:?}"))?;
+            if e.file_type()?.is_file() && FILE.is_match(&name) {
+                out.insert(name, STANDARD.encode(std::fs::read(e.path())?));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -79,13 +99,45 @@ impl Store {
 
     pub fn recipe(&self, name: &str) -> Result<Recipe> {
         let manifest = self.manifest(name)?.ok_or_else(|| anyhow!("no such package {name}"))?;
-        Ok(Recipe { manifest, overrides: self.overrides()? })
+        Ok(Recipe { manifest, overrides: self.overrides()?, files: self.files(name)? })
+    }
+
+    fn package_dir(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.manifest_path(name)?.with_file_name(""))
+    }
+
+    pub fn files(&self, name: &str) -> Result<Files> {
+        read_files(&self.package_dir(name)?)
+    }
+
+    /// Writes or, without content, removes one file of a package.
+    pub fn save_file(&self, package: &str, file: &str, content: Option<&str>) -> Result<()> {
+        let _guard = lock(&self.write);
+        if self.manifest(package)?.is_none() {
+            bail!("no such package {package}");
+        }
+        self.write_extra(package, file, content)
+    }
+
+    fn write_extra(&self, package: &str, file: &str, content: Option<&str>) -> Result<()> {
+        if !FILE.is_match(file) {
+            bail!("bad file name {file:?}: use letters, digits and . _ + -");
+        }
+        let path = self.package_dir(package)?.join("files").join(file);
+        if let Ok(old) = std::fs::read(&path) {
+            self.keep(&path, &old)?;
+        }
+        match content {
+            Some(c) => write_file(&path, &STANDARD.decode(c).context("content is not base64")?, 0o644),
+            None => Ok(std::fs::remove_file(&path)?),
+        }
     }
 
     /// Saves a manifest if it still equals `base` (empty for a new package).
     pub fn save_manifest(&self, name: &str, base: &str, text: &str) -> Result<()> {
         let overrides = self.overrides()?;
-        let with = |m: &str| Recipe { manifest: m.into(), overrides: overrides.clone() };
+        let files = if base.is_empty() { Files::new() } else { self.files(name)? };
+        let with = |m: &str| Recipe { manifest: m.into(), overrides: overrides.clone(), files: files.clone() };
         self.apply(name, &with(base), &with(text))
     }
 
@@ -99,7 +151,7 @@ impl Store {
         self.replace(&self.dir.join("overrides.yaml"), &current, text)
     }
 
-    /// Saves both files, unless either was changed by someone else since `base`.
+    /// Saves a recipe, unless someone else changed it since `base`.
     pub fn apply(&self, name: &str, base: &Recipe, new: &Recipe) -> Result<()> {
         let m = Manifest::parse(&new.manifest)?;
         if m.name != name {
@@ -110,8 +162,14 @@ impl Store {
         let manifest = self.manifest(name)?.unwrap_or_default();
         let overrides = self.overrides()?;
         let touches_overrides = new.overrides != base.overrides;
-        if manifest != base.manifest || touches_overrides && overrides != base.overrides {
+        if manifest != base.manifest || self.files(name)? != base.files || touches_overrides && overrides != base.overrides {
             return Err(Conflict.into());
+        }
+        for (f, c) in new.files.iter().filter(|(f, c)| base.files.get(*f) != Some(c)) {
+            self.write_extra(name, f, Some(c))?;
+        }
+        for f in base.files.keys().filter(|f| !new.files.contains_key(*f)) {
+            self.write_extra(name, f, None)?;
         }
         self.replace(&self.manifest_path(name)?, &manifest, &new.manifest)?;
         if touches_overrides {
@@ -125,11 +183,16 @@ impl Store {
             return Ok(());
         }
         if !old.is_empty() {
-            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
-            let name = format!("{}.{stamp}", file.strip_prefix(&self.dir)?.display());
-            write_file(&self.dir.join("history").join(name), old.as_bytes(), 0o644)?;
+            self.keep(file, old.as_bytes())?;
         }
         write_file(file, new.as_bytes(), 0o644)
+    }
+
+    /// Puts a version that is about to be replaced into history/.
+    fn keep(&self, file: &Path, old: &[u8]) -> Result<()> {
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
+        let name = format!("{}.{stamp}", file.strip_prefix(&self.dir)?.display());
+        write_file(&self.dir.join("history").join(name), old, 0o644)
     }
 }
 
@@ -156,6 +219,12 @@ mod tests {
         s.apply("tmux", &base, &new).unwrap();
         assert_eq!(s.recipe("tmux").unwrap(), new);
         assert!(s.apply("tmux", &base, &new).unwrap_err().is::<Conflict>());
+        s.save_file("tmux", "a.patch", Some(&STANDARD.encode("x"))).unwrap();
+        assert!(s.apply("tmux", &new, &new).unwrap_err().is::<Conflict>(), "a new file is a change too");
+        let base = s.recipe("tmux").unwrap();
+        s.apply("tmux", &base, &Recipe { files: Files::new(), ..base.clone() }).unwrap();
+        assert!(s.files("tmux").unwrap().is_empty());
+        assert!(s.save_file("tmux", "../package.yaml", None).is_err());
         assert!(s.manifest("../../etc/passwd").is_err());
         assert!(s.save_manifest("htop", "", &new.manifest).is_err());
         std::fs::remove_dir_all(dir).unwrap();

@@ -31,6 +31,12 @@ pub struct Manifest {
     pub license_files: Vec<String>,
     #[serde(default)]
     pub docs: Vec<String>,
+    /// Applied in order with `patch -p1` before the build.
+    #[serde(default)]
+    pub patches: Vec<PatchFile>,
+    /// Files kept next to the manifest and installed as they are.
+    #[serde(default)]
+    pub files: Vec<ExtraFile>,
     #[serde(default)]
     pub build_requires: Vec<String>,
     #[serde(default)]
@@ -93,6 +99,55 @@ impl Runtime {
     }
 }
 
+/// `fix.patch`, or `{file: fix.patch, only: [debian-12]}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(from = "PatchForm")]
+pub struct PatchFile {
+    pub file: String,
+    pub only: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PatchForm {
+    Name(String),
+    Scoped(ScopedPatch),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedPatch {
+    file: String,
+    #[serde(default)]
+    only: Vec<String>,
+}
+
+impl From<PatchForm> for PatchFile {
+    fn from(p: PatchForm) -> Self {
+        match p {
+            PatchForm::Name(file) => Self { file, only: vec![] },
+            PatchForm::Scoped(p) => Self { file: p.file, only: p.only },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraFile {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub executable: bool,
+    /// Distros, releases or targets; empty means all.
+    #[serde(default)]
+    pub only: Vec<String>,
+}
+
+/// The files next to a manifest: name -> base64 content.
+pub type Files = BTreeMap<String, String>;
+
+pub const MAX_FILES: usize = 8 << 20;
+
 /// Scope (distro, release or target) -> capability -> package name.
 pub type Overrides = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -136,6 +191,8 @@ re!(VERSION, r"^[0-9][A-Za-z0-9.+~]*$");
 re!(SHA256, r"^[0-9a-f]{64}$");
 re!(PACKAGE, r"^[A-Za-z0-9][A-Za-z0-9+._-]*$");
 re!(CAPABILITY, r"^(pkgconfig|cmd|header|soname)\(([A-Za-z0-9][A-Za-z0-9+._/-]*)\)$");
+re!(FILE, r"^[A-Za-z0-9][A-Za-z0-9._+-]*$");
+re!(INSTALL_PATH, r"^/(usr|etc)(/[A-Za-z0-9._+@-]+)+$");
 re!(SECTION, r"^[a-z0-9/-]+$");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +241,13 @@ impl Manifest {
         {
             check(!v.contains(char::is_control), format!("{field} must be a single line"));
         }
+        for f in m.patches.iter().map(|p| &p.file).chain(m.files.iter().map(|f| &f.from)) {
+            check(FILE.is_match(f), format!("bad file name {f:?}"));
+        }
+        for f in &m.files {
+            let fine = INSTALL_PATH.is_match(&f.to) && !f.to.split('/').any(|p| p == "." || p == "..");
+            check(fine, format!("files must go to a full path under /usr or /etc, got {:?}", f.to));
+        }
         if let BuildSteps::Script { script } = &m.build {
             check(!script.trim().is_empty(), "build.script is empty".into());
         }
@@ -206,6 +270,27 @@ impl Manifest {
             check(glob::Pattern::new(g).is_ok(), format!("bad pattern {g:?}"));
         }
         if errors.is_empty() { Ok(m) } else { bail!("manifest: {}", errors.join("; ")) }
+    }
+}
+
+impl Manifest {
+    /// Checks what the manifest alone cannot know: that its files exist, and that every
+    /// `only` names something real. A typo there would silently drop a patch.
+    pub fn check_files(&self, files: &Files, scopes: &[&str]) -> Result<()> {
+        let mut errors = Vec::new();
+        let patches = self.patches.iter().map(|p| (&p.file, &p.only));
+        for (name, only) in patches.chain(self.files.iter().map(|f| (&f.from, &f.only))) {
+            if !files.contains_key(name) {
+                errors.push(format!("the file {name} does not exist"));
+            }
+            errors.extend(
+                only.iter().filter(|s| !scopes.contains(&s.as_str())).map(|s| format!("{name}: unknown distro or target {s:?}")),
+            );
+        }
+        if files.values().map(|c| c.len() / 4 * 3).sum::<usize>() > MAX_FILES {
+            errors.push("the extra files are larger than 8 MiB in total".into());
+        }
+        if errors.is_empty() { Ok(()) } else { bail!("manifest: {}", errors.join("; ")) }
     }
 }
 
@@ -278,6 +363,27 @@ mod tests {
             Manifest::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
         }
         parse_overrides(&std::fs::read_to_string("overrides.yaml").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn patches_and_files() {
+        let base = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
+        let with = |s: &str| Manifest::parse(&format!("{base}\n{s}\n"));
+        let m = with("patches: [a.patch, {file: b.patch, only: [debian-12]}]\nfiles: [{from: x.desktop, to: /usr/share/applications/x.desktop}]").unwrap();
+        assert_eq!((m.patches[1].file.as_str(), m.patches[1].only.as_slice()), ("b.patch", &["debian-12".to_string()][..]));
+        let files: Files = ["a.patch", "b.patch", "x.desktop"].map(|f| (f.to_string(), String::new())).into();
+        m.check_files(&files, &["debian-12"]).unwrap();
+        assert!(m.check_files(&files, &["debian-13"]).unwrap_err().to_string().contains("unknown distro"));
+        assert!(m.check_files(&Files::new(), &["debian-12"]).unwrap_err().to_string().contains("does not exist"));
+        for bad in [
+            "patches: [../a.patch]",
+            "files: [{from: x, to: /usr/../root/x}]",
+            "files: [{from: x, to: /home/x}]",
+            "files: [{from: x, to: '/usr/a b'}]",
+            "patches: [{file: a, olny: [x]}]",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

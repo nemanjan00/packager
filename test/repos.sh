@@ -27,7 +27,7 @@ try() {
 		fedora-*)
 			image=${release/-/:} config=/etc/yum.repos.d/packager.repo prepare=true
 			origin="rpm -q --qf '%{packager}\n' $package"
-			forget='rm -rf /var/cache/libdnf5' refresh='dnf makecache --repo=packager' ;;
+			forget='rm -rf /var/cache/libdnf5' refresh="dnf -q repoquery --repo=packager $package | grep ." ;; # dnf skips a bad repository
 		*)
 			image=${release/-/:} config=/etc/apt/sources.list.d/packager.list
 			prepare='export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y curl ca-certificates'

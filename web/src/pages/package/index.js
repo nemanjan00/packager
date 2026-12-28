@@ -9,6 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from "@nemanjan00/qrp-shadcdn/reu
 import api from "@/services/api/index.js";
 import { BuildTable } from "@/components/build-table/index.js";
 import { CodeEditor } from "@/components/code-editor/index.js";
+import { FileList } from "@/components/file-list/index.js";
 import { Loaded, Nothing, Page, live } from "@/components/page/index.js";
 import { StatusBadge } from "@/components/status-badge/index.js";
 import { TargetPicker } from "@/components/target-picker/index.js";
@@ -123,10 +124,11 @@ export const PackagePage = (name) => {
 	}, Loaded(data, () => el("div", { class: "flex min-w-0 flex-col gap-6" },
 		when(() => data.data.error, (error) => Alert({ variant: "destructive" }, AlertTitle("The manifest is not valid"), AlertDescription(error))),
 		Tabs({ defaultValue: "manifest" },
-			TabsList(TabsTrigger({ value: "manifest" }, "Manifest"), TabsTrigger({ value: "builds" }, "Builds"),
+			TabsList(TabsTrigger({ value: "manifest" }, "Manifest"), TabsTrigger({ value: "files" }, "Files"), TabsTrigger({ value: "builds" }, "Builds"),
 				TabsTrigger({ value: "published" }, "Published")),
 			TabsContent({ value: "manifest" }, el("div", { class: "grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]" },
 				Manifest(name, data), StartBuild(name))),
+			TabsContent({ value: "files" }, FileList(name, data)),
 			TabsContent({ value: "builds" }, Builds(name)),
 			TabsContent({ value: "published" }, PublishedList(data))))));
 };

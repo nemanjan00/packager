@@ -53,6 +53,15 @@ See `packages/htop/package.yaml`. Build dependencies are capabilities, not packa
 Then linked libraries and file lists are compared between targets. A difference fails the
 build, because it usually means a feature silently went missing somewhere.
 
+`patches:` and `files:` add what upstream does not ship, such as fixes, desktop entries and
+icons. The files live in `files/` next to the manifest, and `only:` limits one to some distros:
+
+    patches:
+      - fix-crash.patch
+      - {file: old-gcc.patch, only: [debian-12]}
+    files:
+      - {from: app.desktop, to: /usr/share/applications/app.desktop}
+
 `runtime:` lists what scanning cannot see, such as libraries opened with `dlopen`.
 `overrides.yaml` maps a capability to a package where lookup is ambiguous or wrong.
 
@@ -80,7 +89,8 @@ The loop is part of this program and talks to any OpenAI-compatible API:
 It sends the model the manifest, overrides, and the logs and source files it asks for. The
 agent edits a draft, and can save it only after exactly that draft passed on every native
 target. Otherwise you decide whether to apply it. The review screen points out edits to
-tests, sources, build steps and comparison rules. Earlier versions are kept in `history/`.
+tests, sources, build steps, patches and comparison rules, and to overrides that other
+packages share. Earlier versions are kept in `history/`.
 Check your provider's terms before
 offering this to others: Kimi's coding plan is for personal, interactive use.
 
@@ -115,5 +125,5 @@ without it every user has to trust a new key.
 
 ## Not supported yet
 
-Split packages, install scripts, users, systemd units, setuid files, runtime dependencies of
-scripts, and 32-bit targets.
+Split packages, shared libraries used by programs in the same package, install scripts, users,
+enabling systemd units, setuid files, runtime dependencies of scripts, and 32-bit targets.
