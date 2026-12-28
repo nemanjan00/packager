@@ -30,5 +30,6 @@
 	"sessions": { "path": "/admin/tuning", "title": "Tuning", "data": { "sessions": "/sessions" } },
 	"session": { "path": "/admin/tuning/:id", "title": "Tuning {session.session.package}", "data": { "session": "/sessions/:id" } },
 	"repos": { "path": "/admin/repos", "title": "Repositories", "data": { "repos": "/repos" } },
+	"names": { "path": "/admin/names", "title": "Package names", "data": { "names": "/known" } },
 	"overrides": { "path": "/admin/overrides", "title": "Overrides", "data": { "overrides": "/overrides" } }
 }

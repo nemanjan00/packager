@@ -24,6 +24,9 @@ pub struct BuildResult {
     /// Package file, relative to the build directory.
     pub package: String,
     pub build_deps: BTreeMap<String, String>,
+    /// Every capability of the recipe, runtime ones included, and its package.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
     pub requires: Vec<String>,
     pub recommends: Vec<String>,
     pub suggests: Vec<String>,
@@ -90,6 +93,7 @@ impl Job {
         self.compile(&image).await?;
         let mut res = self.inspect()?;
         res.build_deps = build_deps;
+        res.names = names.clone();
 
         self.stage("scan");
         if !res.needed.is_empty() {

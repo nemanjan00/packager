@@ -14,8 +14,8 @@ Commit and push at every working milestone with `bin/push.sh` (it refuses to pus
 
 Tested: htop, tmux and jq on 7 amd64 releases, installed from the served repositories with
 signature checks on (`test/repos.sh`); jq was imported by the agent from its name alone.
-htop also passed on arm64 (QEMU) with the Go prototype. **arm64 was not rerun since the port
-to Rust**, including `dpkg-deb`/`rpmbuild` packing.
+jq also passed on Debian 13 and Fedora 45 arm64 (QEMU) and is published for both. The arm64
+packages were tested in clean images at build time, not installed from the served repository.
 
 ## Ideas, not started
 - Packages that depend on other packages from our own repository: build containers do not have

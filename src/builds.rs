@@ -15,6 +15,7 @@ use crate::compare;
 use crate::docker::{Docker, Log};
 use crate::fetch;
 use crate::job::{BuildResult, Job};
+use crate::known::Known;
 use crate::manifest::{Files, Manifest, parse_overrides};
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
@@ -102,6 +103,7 @@ pub struct Builds {
     pub targets: Arc<Vec<Target>>,
     repo: Arc<Repo>,
     signer: Arc<Signer>,
+    pub known: Arc<Known>,
     all: Mutex<BTreeMap<String, Build>>,
     running: Mutex<HashMap<String, Running>>,
     slots: Semaphore,
@@ -122,6 +124,7 @@ impl Builds {
         targets: Arc<Vec<Target>>,
         repo: Arc<Repo>,
         signer: Arc<Signer>,
+        known: Arc<Known>,
         parallel: usize,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
@@ -141,6 +144,12 @@ impl Builds {
             }
             all.insert(b.id.clone(), b);
         }
+        // Builds from before this was recorded still have something to teach.
+        for b in all.values() {
+            for s in &b.targets {
+                learn(&known, &targets, s);
+            }
+        }
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Ok(Arc::new(Self {
             dir,
@@ -148,6 +157,7 @@ impl Builds {
             targets,
             repo,
             signer,
+            known,
             all: Mutex::new(all),
             running: Default::default(),
             slots: Semaphore::new(parallel),
@@ -400,6 +410,9 @@ impl Builds {
                 }
             }
         });
+        if let Some(s) = self.get(id).and_then(|b| b.targets.into_iter().find(|s| s.id == t.id)) {
+            learn(&self.known, &self.targets, &s);
+        }
     }
 
     /// Waits until a build is finished.
@@ -515,6 +528,13 @@ impl Builds {
         };
         job.test(&clean, file).await
     }
+}
+
+/// Remembers which packages a passed target used.
+fn learn(known: &Known, targets: &[Target], s: &TargetState) {
+    let (Some(r), Some(t)) = (&s.result, targets.iter().find(|t| t.id == s.id)) else { return };
+    let names = if r.names.is_empty() { &r.build_deps } else { &r.names };
+    known.proven(&t.release, names, s.finished.unwrap_or_default());
 }
 
 /// Adapts a FnOnce for `for_each` on an iterator of at most one item.

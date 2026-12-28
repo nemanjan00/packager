@@ -80,6 +80,7 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 			go("/admin/repos"), () => shoot(page, "repositories"),
 			() => page.click("role=tab[name=debian-13]"), () => page.click("role=tab[name='Used by']"),
 			() => page.locator("[data-dependencies='debian-13']").scrollIntoViewIfNeeded(), () => shoot(page, "dependencies"),
+			go("/admin/names"), () => shoot(page, "names"),
 			go("/admin/overrides"), () => shoot(page, "overrides"),
 			() => page.click("text=Light or dark"),
 			go("/admin/repos"), () => shoot(page, "repositories-light"),

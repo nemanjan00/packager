@@ -88,6 +88,14 @@ word and a derived distro a few lines:
       suffix: ~ubuntu{release}
       releases: ["24.04", "26.04"]
 
+## Package names across distros
+
+The service remembers what every distro calls the same thing, from each build that passed and
+each lookup. The table is searchable in the UI, and the agent uses it to translate the names in
+imported recipes. Builds never rely on it: they always ask the distro's current index.
+
+![The same capability and its package in each distro](docs/screenshots/names.png)
+
 ## Tuning harness
 
 The loop is part of this program and talks to any OpenAI-compatible API:

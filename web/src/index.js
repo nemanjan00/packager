@@ -10,6 +10,7 @@ import { BuildsPage } from "@/pages/builds/index.js";
 import { CatalogPage } from "@/pages/catalog/index.js";
 import { CatalogPackagePage } from "@/pages/catalog-package/index.js";
 import { LoginPage } from "@/pages/login/index.js";
+import { NamesPage } from "@/pages/names/index.js";
 import { OverridesPage } from "@/pages/overrides/index.js";
 import { PackagePage } from "@/pages/package/index.js";
 import { PackagesPage } from "@/pages/packages/index.js";
@@ -31,6 +32,7 @@ const PAGES = {
 	sessions: SessionsPage,
 	session: SessionPage,
 	repos: ReposPage,
+	names: NamesPage,
 	overrides: OverridesPage
 };
 

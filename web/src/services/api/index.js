@@ -66,6 +66,7 @@ const api = {
 
 	getRepos: () => get("/repos"),
 	getDependencies: (release) => client.get(path("repos", release, "dependencies")),
+	getKnownNames: () => get("/known"),
 	recheck: () => client.post("/recheck", {})
 };
 

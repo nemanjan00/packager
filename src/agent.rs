@@ -270,6 +270,12 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
         &[],
     ),
     (
+        "known_packages",
+        "Search what earlier builds learned about package names across distros, by capability or by any distro's package name. Use it to translate names from an imported recipe, then confirm with find_package.",
+        &["name"],
+        &[],
+    ),
+    (
         "list_source",
         "List files in the draft's source tree, optionally only paths matching an extended regular expression.",
         &[],
@@ -621,6 +627,7 @@ impl Harness {
                 self.edit(id, |s| s.overrides = next)?;
                 saved()
             }
+            "known_packages" => Ok(self.builds.known.search(&a.name)),
             "find_package" => self.find_package(&a.capability, cancel).await,
             "list_source" => {
                 let script = r#"find . -type f | sed 's|^\./||' | sort | { grep -E -- "$1" || true; } | head -400"#;
@@ -745,7 +752,12 @@ impl Harness {
                     let (_, base) = docker.toolchain(&self.builds.cache, t).await?;
                     find_packages(docker, t, &base, vec![capability.into()]).await
                 };
-                match found.await {
+                let found = found.await;
+                if let Ok(f) = &found {
+                    let packages: Vec<String> = f.values().flatten().cloned().collect();
+                    self.builds.known.looked_up(release, capability, &packages);
+                }
+                match found {
                     Err(e) => format!("{release}: {e:#}"),
                     Ok(f) if f.is_empty() => format!("{release}: nothing provides it"),
                     Ok(f) => format!("{release}: {}", f.into_values().flatten().collect::<Vec<_>>().join(", ")),

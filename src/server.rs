@@ -134,6 +134,7 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/sessions/{id}/{action}", post(session_action))
         .route("/repos", get(repos))
         .route("/repos/{release}/dependencies", get(dependencies))
+        .route("/known", get(known))
         .route("/recheck", post(recheck))
         .layer(middleware::from_fn_with_state(app, authenticate));
     private
@@ -677,6 +678,11 @@ async fn dependencies(State(app): S, Path(release): Path<String>) -> Api {
         }));
     }
     Ok(Json(json!({"release": release, "packages": packages})))
+}
+
+async fn known(State(app): S) -> Json<Value> {
+    let distros: std::collections::BTreeSet<&str> = app.targets.iter().map(|t| t.distro.as_str()).collect();
+    Json(json!({"distros": distros, "rows": app.builds.known.rows(&app.targets)}))
 }
 
 async fn recheck(State(app): S) -> Api {

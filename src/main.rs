@@ -7,6 +7,7 @@ mod docker;
 mod fetch;
 mod git;
 mod job;
+mod known;
 mod manifest;
 mod pages;
 mod repo;
@@ -213,7 +214,9 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
     let store = Arc::new(store::Store::open(&data.join("recipes"))?);
     let cache = data.join("cache");
     let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
-    let builds = builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), parallel)?;
+    let known = Arc::new(known::Known::open(data.join("known-packages.json"))?);
+    let builds =
+        builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), known, parallel)?;
     let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
     let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm, a.maintainer)?;
     let app = Arc::new(server::App {

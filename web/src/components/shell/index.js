@@ -3,19 +3,20 @@ import {
 	Button, Separator, Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader, SidebarInset, SidebarMenu,
 	SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger
 } from "@nemanjan00/qrp-shadcdn";
-import { Boxes, Hammer, LogOut, Moon, Package, Server, Shuffle, Sparkles } from "lucide";
+import { Boxes, Hammer, Languages, LogOut, Moon, Package, Server, Shuffle, Sparkles } from "lucide";
 import api from "@/services/api/index.js";
 import { icons } from "@/utils/lucide/index.js";
 import { showError } from "@/utils/errors/index.js";
 import { toggleTheme } from "@/utils/theme/index.js";
 
-const Icons = icons({ Boxes, Hammer, LogOut, Moon, Package, Server, Shuffle, Sparkles });
+const Icons = icons({ Boxes, Hammer, Languages, LogOut, Moon, Package, Server, Shuffle, Sparkles });
 
 const SECTIONS = [
 	{ href: "/admin", label: "Packages", icon: Icons.Package, match: /^\/admin(\/packages.*)?$/ },
 	{ href: "/admin/builds", label: "Builds", icon: Icons.Hammer, match: /^\/admin\/builds/ },
 	{ href: "/admin/tuning", label: "Tuning", icon: Icons.Sparkles, match: /^\/admin\/tuning/ },
 	{ href: "/admin/repos", label: "Repositories", icon: Icons.Server, match: /^\/admin\/repos/ },
+	{ href: "/admin/names", label: "Package names", icon: Icons.Languages, match: /^\/admin\/names/ },
 	{ href: "/admin/overrides", label: "Overrides", icon: Icons.Shuffle, match: /^\/admin\/overrides/ }
 ];
 
