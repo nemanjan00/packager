@@ -1,6 +1,8 @@
-.packager/
-dist/
-/packager
-.env
 /data/
+/dist/
+.env
 node_modules/
+.packager/
+/stage/
+/target/
+web/dist/

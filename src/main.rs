@@ -1,0 +1,250 @@
+//! Builds native packages for many distros from one manifest, and serves them.
+
+mod agent;
+mod builds;
+mod compare;
+mod docker;
+mod fetch;
+mod job;
+mod manifest;
+mod repo;
+mod server;
+mod sign;
+mod store;
+mod target;
+mod util;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use futures_util::future::join_all;
+use tokio_util::sync::CancellationToken;
+
+use crate::target::{Target, load_builders, native_arch, select};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Builder definitions to use instead of the built-in builders.yaml
+    #[arg(long, global = true)]
+    builders: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Build a manifest once, into dist/
+    Build(BuildArgs),
+    /// Run the web UI, API, tuning harness and package repositories
+    Serve(ServeArgs),
+    /// List all known targets
+    Targets,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    manifest: PathBuf,
+    /// Distros, releases or targets: debian, debian-13, debian-13-arm64 [default: all]
+    #[arg(long, value_delimiter = ',')]
+    targets: Vec<String>,
+    /// Architectures; foreign ones run under QEMU
+    #[arg(long, value_delimiter = ',', default_value = native_arch())]
+    arch: Vec<String>,
+    #[arg(long, default_value = "overrides.yaml")]
+    overrides: PathBuf,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Directory for all state
+    #[arg(long, default_value = "data", env = "PACKAGER_DATA")]
+    data: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:8080", env = "PACKAGER_LISTEN")]
+    listen: String,
+    /// Public address used in the repository instructions
+    #[arg(long, default_value = "", env = "PACKAGER_URL")]
+    url: String,
+    /// Admin token [default: generated and kept in the data directory]
+    #[arg(long, env = "PACKAGER_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// Targets built at the same time [default: a quarter of the CPUs, at most 8]
+    #[arg(long, env = "PACKAGER_PARALLEL")]
+    parallel: Option<usize>,
+    /// Hours between checks of the published packages, 0 for never
+    #[arg(long, default_value_t = 24, env = "PACKAGER_CHECK_HOURS")]
+    check_hours: u64,
+    #[arg(long, default_value = "https://api.kimi.ai/coding/v1", env = "PACKAGER_LLM_URL")]
+    llm_url: String,
+    #[arg(long, default_value = "k3.2-flash", env = "PACKAGER_LLM_MODEL")]
+    llm_model: String,
+    #[arg(long, default_value = "", env = "PACKAGER_LLM_KEY", hide_env_values = true)]
+    llm_key: String,
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let text = match &cli.builders {
+        Some(p) => std::fs::read_to_string(p).with_context(|| p.display().to_string())?,
+        None => target::DEFAULT_BUILDERS.into(),
+    };
+    let targets = load_builders(&text)?;
+    match cli.command {
+        Command::Targets => targets.iter().for_each(|t| println!("{}", t.id)),
+        Command::Build(a) => build(a, &targets).await?,
+        Command::Serve(a) => serve(a, targets).await?,
+    }
+    Ok(())
+}
+
+async fn shutdown() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
+    let manifest = std::fs::read_to_string(&a.manifest).with_context(|| a.manifest.display().to_string())?;
+    let manifest = Arc::new(manifest::Manifest::parse(&manifest)?);
+    let overrides = if a.overrides.exists() { std::fs::read_to_string(&a.overrides)? } else { String::new() };
+    let overrides = Arc::new(manifest::parse_overrides(&overrides)?);
+    let targets = select(all, &a.targets, &a.arch)?;
+    let work = PathBuf::from(".packager");
+    let source = fetch::source(&work, &manifest.source).await?;
+    let cancel = CancellationToken::new();
+    let on_signal = cancel.clone();
+    tokio::spawn(async move {
+        shutdown().await;
+        on_signal.cancel();
+    });
+    let logs = work.join("logs").join(&manifest.name);
+    let mut jobs = Vec::new();
+    for t in &targets {
+        let id = t.id.clone();
+        jobs.push(job::Job {
+            manifest: manifest.clone(),
+            overrides: overrides.clone(),
+            target: t.clone(),
+            source: source.clone(),
+            rebuild: 0,
+            cache: work.clone(),
+            dir: ".".into(),
+            docker: docker::Docker {
+                log: docker::Log::create(&logs.join(format!("{id}.log")))?,
+                cancel: cancel.clone(),
+                cpus: (cores() / targets.len()).max(1),
+            },
+            signer: None,
+            on_stage: Box::new(move |s| println!("{id:<19} {s}")),
+        });
+    }
+    let results = join_all(jobs.iter().map(|j| async {
+        let r = j.build().await;
+        if let Ok(r) = &r {
+            println!("{:<19} ok  {}", r.target, r.package);
+        }
+        r
+    }))
+    .await;
+    std::fs::remove_dir_all("stage").ok();
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    for (t, r) in targets.iter().zip(results) {
+        match r {
+            Ok(r) => passed.push(r),
+            Err(e) => failed.push(format!("{}: {e:#}", t.id)),
+        }
+    }
+    if !failed.is_empty() {
+        bail!("{}\nlogs: {}", failed.join("\n"), logs.display());
+    }
+    let report = PathBuf::from("dist").join(format!("{}.report.json", manifest.name));
+    util::write_file(&report, &serde_json::to_vec_pretty(&passed)?, 0o644)?;
+    let differences = compare::differences(&manifest.compare, &passed.iter().collect::<Vec<_>>());
+    if !differences.is_empty() {
+        bail!("the packages differ between targets:\n  {}", differences.join("\n  "));
+    }
+    println!("\n{} packages built, tested and consistent; report in {}", passed.len(), report.display());
+    Ok(())
+}
+
+async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
+    std::fs::create_dir_all(&a.data)?;
+    let data = a.data.canonicalize()?;
+    let targets = Arc::new(targets);
+    let parallel = a.parallel.unwrap_or_else(|| (cores() / 4).clamp(1, 8));
+    if parallel == 0 {
+        bail!("--parallel must be at least 1");
+    }
+    let key = data.join("keys/private.asc");
+    let signer = Arc::new(tokio::task::spawn_blocking(move || sign::Signer::load(&key)).await??);
+    let token_file = data.join("token");
+    let token = match a.token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.trim().to_string(),
+        None => {
+            if !token_file.exists() {
+                util::write_file(&token_file, format!("{}\n", util::random_id(24)).as_bytes(), 0o600)?;
+                println!("admin token, also in {}: {}", token_file.display(), std::fs::read_to_string(&token_file)?.trim());
+            }
+            std::fs::read_to_string(&token_file)?.trim().to_string()
+        }
+    };
+    let store = Arc::new(store::Store::open(&data)?);
+    let cache = data.join("cache");
+    let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
+    let builds = builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), parallel)?;
+    let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
+    let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm)?;
+    let app =
+        Arc::new(server::App { store, builds, repo, signer, harness, targets, token, url: a.url, recheck: Default::default() });
+    tokio::spawn(maintain(app.clone(), a.check_hours));
+    let listener = tokio::net::TcpListener::bind(&a.listen).await.with_context(|| a.listen.clone())?;
+    println!("packager on http://{}, signing key {}", a.listen, app.signer.fingerprint);
+    tokio::select! {
+        r = axum::serve(listener, server::router(app.clone())) => r?,
+        _ = shutdown() => {}
+    }
+    // Give running builds a moment to remove their containers.
+    for b in app.builds.list(None).iter().filter(|b| !b.status.done()) {
+        app.builds.cancel(&b.id);
+        tokio::time::timeout(Duration::from_secs(8), app.builds.wait(&b.id)).await.ok();
+    }
+    Ok(())
+}
+
+/// Rechecks published packages on schedule or on request, and removes our unused images:
+/// a new set of toolchain images is made every day.
+async fn maintain(app: Arc<server::App>, hours: u64) {
+    loop {
+        let scheduled = async {
+            match hours {
+                0 => std::future::pending().await,
+                h => tokio::time::sleep(Duration::from_secs(h * 3600)).await,
+            }
+        };
+        tokio::select! {
+            _ = scheduled => {
+                let args = ["image", "prune", "-af", "--filter", &format!("label={}", docker::LABEL), "--filter", "until=72h"];
+                match tokio::process::Command::new("docker").args(args).output().await {
+                    Ok(o) if !o.status.success() => eprintln!("image cleanup: {}", String::from_utf8_lossy(&o.stderr)),
+                    Err(e) => eprintln!("image cleanup: {e}"),
+                    _ => {}
+                }
+            }
+            _ = app.recheck.notified() => {}
+        }
+        if let Err(e) = app.builds.recheck().await {
+            eprintln!("recheck: {e:#}");
+        }
+    }
+}

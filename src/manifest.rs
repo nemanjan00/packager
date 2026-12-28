@@ -1,0 +1,318 @@
+//! The package manifest and the shared overrides, both written by people.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::LazyLock;
+
+use anyhow::{Result, anyhow, bail};
+use regex::Regex;
+use serde::{Deserialize, Deserializer};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    #[serde(deserialize_with = "text")]
+    pub version: String,
+    #[serde(default = "one")]
+    pub release: u32,
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    /// Debian archive section.
+    #[serde(default = "misc")]
+    pub section: String,
+    #[serde(default)]
+    pub homepage: String,
+    pub license: String,
+    pub maintainer: String,
+    pub source: Source,
+    #[serde(default)]
+    pub license_files: Vec<String>,
+    #[serde(default)]
+    pub docs: Vec<String>,
+    #[serde(default)]
+    pub build_requires: Vec<String>,
+    #[serde(default)]
+    pub runtime: Runtime,
+    pub build: BuildSteps,
+    #[serde(default)]
+    pub test: Vec<String>,
+    #[serde(default)]
+    pub compare: CompareRules,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "system", rename_all = "lowercase", deny_unknown_fields)]
+pub enum BuildSteps {
+    Autotools {
+        #[serde(default)]
+        configure: Vec<String>,
+    },
+    Script {
+        script: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompareRules {
+    pub equivalent_libs: Vec<Vec<String>>,
+    pub ignore_files: Vec<String>,
+}
+
+/// What ELF scanning cannot see: dlopen'd libraries, commands, data.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Runtime {
+    pub requires: Vec<RuntimeDep>,
+    pub recommends: Vec<RuntimeDep>,
+    pub suggests: Vec<RuntimeDep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeDep {
+    /// Alternatives; the first one the distro has wins.
+    #[serde(deserialize_with = "one_or_many")]
+    pub needs: Vec<String>,
+    #[serde(default, rename = "for")]
+    pub reason: String,
+}
+
+impl Runtime {
+    pub fn all(&self) -> impl Iterator<Item = &RuntimeDep> {
+        self.requires.iter().chain(&self.recommends).chain(&self.suggests)
+    }
+}
+
+/// Scope (distro, release or target) -> capability -> package name.
+pub type Overrides = BTreeMap<String, BTreeMap<String, String>>;
+
+fn one() -> u32 {
+    1
+}
+
+fn misc() -> String {
+    "misc".into()
+}
+
+/// Accepts `version: 3.5` as well as `version: "3.5"`.
+fn text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match serde_yaml_ng::Value::deserialize(d)? {
+        serde_yaml_ng::Value::String(s) => Ok(s),
+        // 1.10 would silently become 1.1.
+        _ => Err(serde::de::Error::custom("version must be quoted when it looks like a number")),
+    }
+}
+
+fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Either::deserialize(d)? {
+        Either::One(s) => vec![s],
+        Either::Many(v) => v,
+    })
+}
+
+macro_rules! re {
+    ($name:ident, $pattern:expr) => {
+        pub static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).expect("valid regex"));
+    };
+}
+re!(NAME, r"^[a-z0-9][a-z0-9+.-]*$");
+re!(VERSION, r"^[0-9][A-Za-z0-9.+~]*$");
+re!(SHA256, r"^[0-9a-f]{64}$");
+re!(PACKAGE, r"^[A-Za-z0-9][A-Za-z0-9+._-]*$");
+re!(CAPABILITY, r"^(pkgconfig|cmd|header|soname)\(([A-Za-z0-9][A-Za-z0-9+._/-]*)\)$");
+re!(SECTION, r"^[a-z0-9/-]+$");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capability {
+    pub kind: String,
+    pub name: String,
+}
+
+impl Capability {
+    pub fn parse(s: &str) -> Result<Self> {
+        let c = CAPABILITY
+            .captures(s)
+            .ok_or_else(|| anyhow!("bad capability {s:?}: want pkgconfig(x), cmd(x), header(x.h) or soname(x.so.1)"))?;
+        Ok(Self { kind: c[1].into(), name: c[2].into() })
+    }
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", self.kind, self.name)
+    }
+}
+
+impl Manifest {
+    pub fn parse(s: &str) -> Result<Self> {
+        let m: Self = serde_yaml_ng::from_str(s).map_err(|e| anyhow!("manifest: {e}"))?;
+        let mut errors = Vec::new();
+        let mut check = |ok: bool, msg: String| {
+            if !ok {
+                errors.push(msg);
+            }
+        };
+        check(NAME.is_match(&m.name), format!("bad name {:?}", m.name));
+        check(VERSION.is_match(&m.version), format!("bad version {:?}", m.version));
+        check(m.release > 0, "release must be positive".into());
+        check(SECTION.is_match(&m.section), format!("bad section {:?}", m.section));
+        check(m.source.url.starts_with("https://"), "source.url must be an https URL".into());
+        check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
+        check(!m.test.is_empty(), "at least one test is required".into());
+        // These end up in line-based package metadata.
+        for (field, v) in [("summary", &m.summary), ("license", &m.license), ("maintainer", &m.maintainer)] {
+            check(!v.trim().is_empty(), format!("{field} is required"));
+        }
+        for (field, v) in
+            [("summary", &m.summary), ("license", &m.license), ("maintainer", &m.maintainer), ("homepage", &m.homepage)]
+        {
+            check(!v.contains(char::is_control), format!("{field} must be a single line"));
+        }
+        if let BuildSteps::Script { script } = &m.build {
+            check(!script.trim().is_empty(), "build.script is empty".into());
+        }
+        for r in &m.build_requires {
+            match Capability::parse(r) {
+                Ok(c) => check(c.kind != "soname", format!("{r}: soname() is only for runtime")),
+                Err(e) => check(false, e.to_string()),
+            }
+        }
+        for d in m.runtime.all() {
+            check(!d.needs.is_empty(), "runtime dependency without needs".into());
+            check(!d.reason.contains(char::is_control), "a runtime reason must be a single line".into());
+            for n in &d.needs {
+                if let Err(e) = Capability::parse(n) {
+                    check(false, e.to_string());
+                }
+            }
+        }
+        for g in &m.compare.ignore_files {
+            check(glob::Pattern::new(g).is_ok(), format!("bad pattern {g:?}"));
+        }
+        if errors.is_empty() { Ok(m) } else { bail!("manifest: {}", errors.join("; ")) }
+    }
+}
+
+pub fn parse_overrides(s: &str) -> Result<Overrides> {
+    let o: Option<Overrides> = serde_yaml_ng::from_str(s).map_err(|e| anyhow!("overrides: {e}"))?;
+    let o = o.unwrap_or_default();
+    for (scope, m) in &o {
+        for (c, p) in m {
+            Capability::parse(c).map_err(|e| anyhow!("overrides: {scope}: {e}"))?;
+            if !PACKAGE.is_match(p) {
+                bail!("overrides: {scope}: bad package name {p:?}");
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// Changes one override in the YAML text, leaving comments and order alone.
+/// `package: None` removes the entry.
+pub fn edit_override(text: &str, scope: &str, capability: &str, package: Option<&str>) -> Result<String> {
+    let mut want = parse_overrides(text)?;
+    match package {
+        Some(p) => {
+            want.entry(scope.into()).or_default().insert(capability.into(), p.into());
+        }
+        None => {
+            let gone = want.get_mut(scope).and_then(|m| m.remove(capability));
+            if gone.is_none() {
+                bail!("no override for {capability} in {scope}");
+            }
+            want.retain(|_, m| !m.is_empty());
+        }
+    }
+    let mut lines: Vec<String> = text.lines().filter(|l| l.trim() != "{}").map(Into::into).collect();
+    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '#']);
+    let start = lines.iter().position(|l| l.trim_end() == format!("{scope}:"));
+    let end = start.map(|s| (s + 1..lines.len()).find(|&i| top(&lines[i])).unwrap_or(lines.len()));
+    let entry =
+        start.zip(end).and_then(|(s, e)| (s + 1..e).find(|&i| lines[i].trim_start().starts_with(&format!("{capability}:"))));
+    match (package, start, entry) {
+        (Some(p), _, Some(i)) => lines[i] = format!("  {capability}: {p}"),
+        (Some(p), Some(s), None) => lines.insert(s + 1, format!("  {capability}: {p}")),
+        (Some(p), None, None) => lines.extend([format!("{scope}:"), format!("  {capability}: {p}")]),
+        (None, Some(s), Some(i)) => {
+            lines.remove(i);
+            if !want.contains_key(scope) {
+                lines.remove(s);
+            }
+        }
+        (None, ..) => {}
+    }
+    if want.is_empty() {
+        lines.push("{}".into());
+    }
+    let out = lines.join("\n") + "\n";
+    // Hand-written YAML can take forms this line editor does not know.
+    if parse_overrides(&out).ok().as_ref() != Some(&want) {
+        bail!("overrides.yaml has an unusual layout, edit it by hand");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_manifests_parse() {
+        for p in ["packages/tmux/package.yaml", "packages/htop/package.yaml"] {
+            Manifest::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+        }
+        parse_overrides(&std::fs::read_to_string("overrides.yaml").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn capabilities() {
+        for s in ["pkgconfig(gtk+-3.0)", "cmd(bison)", "header(sys/queue.h)", "soname(libx.so.1)"] {
+            assert_eq!(Capability::parse(s).unwrap().to_string(), s);
+        }
+        for s in ["libssl-dev", "cmd()", "cmd(a b)", "cmd($(id))", "cmd(-x)", "cmd(x);id", "cmd(x)\n"] {
+            assert!(Capability::parse(s).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_metadata_injection_and_unsafe_sources() {
+        let good = std::fs::read_to_string("packages/tmux/package.yaml").unwrap();
+        for (from, to) in [
+            ("summary: Terminal multiplexer", "summary: \"x\\nDepends: evil\""),
+            ("https://github.com", "http://github.com"),
+            ("- cmd(bison)", "- soname(libx.so.1)"),
+            ("release: 1", "releese: 1"),
+        ] {
+            assert!(good.contains(from));
+            assert!(Manifest::parse(&good.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn override_edits_keep_comments() {
+        let text = "# top\ndebian:\n  cmd(a): a # why\n";
+        let added = edit_override(text, "debian", "cmd(b)", Some("b")).unwrap();
+        assert_eq!(added, "# top\ndebian:\n  cmd(b): b\n  cmd(a): a # why\n");
+        assert_eq!(edit_override(&added, "debian", "cmd(b)", None).unwrap(), text);
+        assert_eq!(edit_override("# top\n{}\n", "arch", "cmd(b)", Some("b")).unwrap(), "# top\narch:\n  cmd(b): b\n");
+        assert_eq!(edit_override("arch:\n  cmd(b): b\n", "arch", "cmd(b)", None).unwrap(), "{}\n");
+        assert!(edit_override(text, "debian", "cmd(zz)", None).is_err());
+        assert!(edit_override(text, "debian", "cmd(b)", Some("b; id")).is_err());
+    }
+}

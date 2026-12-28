@@ -1,0 +1,492 @@
+//! HTTP: the web UI and its API behind a token, and the public repositories.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow};
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use rust_embed::Embed;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::agent::{Harness, risks};
+use crate::builds::{Build, Builds, Request as BuildRequest};
+use crate::manifest::Manifest;
+use crate::repo::{Published, Repo};
+use crate::sign::Signer;
+use crate::store::{Conflict, Recipe, Store};
+use crate::target::{Target, native_arch, select};
+use crate::util::sha256;
+
+#[derive(Embed)]
+#[folder = "web/dist"]
+#[allow_missing = true]
+struct Web;
+
+pub struct App {
+    pub store: Arc<Store>,
+    pub builds: Arc<Builds>,
+    pub repo: Arc<Repo>,
+    pub signer: Arc<Signer>,
+    pub harness: Arc<Harness>,
+    pub targets: Arc<Vec<Target>>,
+    pub token: String,
+    /// Public address; taken from the request when empty.
+    pub url: String,
+    pub recheck: Notify,
+}
+
+type S = State<Arc<App>>;
+type Api<T = Value> = Result<Json<T>, ApiError>;
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        let status = if e.is::<Conflict>() { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        Self(status, format!("{e:#}"))
+    }
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("no such {what}"))
+}
+
+fn ok() -> Api {
+    Ok(Json(json!({"ok": true})))
+}
+
+const COOKIE: &str = "packager_session";
+
+impl App {
+    /// A hash, so a leaked cookie does not reveal the token itself.
+    fn cookie(&self) -> String {
+        sha256(format!("cookie:{}", self.token).as_bytes())
+    }
+
+    fn authorized(&self, h: &HeaderMap) -> bool {
+        // Comparing hashes hides how much of a guess was right.
+        let same = |a: &str, b: &str| sha256(a.as_bytes()) == sha256(b.as_bytes());
+        let text = |n| h.get(n).and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or_default();
+        if let Some(t) = text(header::AUTHORIZATION).strip_prefix("Bearer ") {
+            return same(t, &self.token);
+        }
+        let cookie = self.cookie();
+        text(header::COOKIE).split(';').filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).any(|c| same(c, &cookie))
+    }
+
+    fn public_url(&self, h: &HeaderMap) -> String {
+        if !self.url.is_empty() {
+            return self.url.trim_end_matches('/').into();
+        }
+        // This lands in shell commands people copy, so allow only what a host can contain.
+        let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let fine = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || ".:-[]".contains(c));
+        format!("http://{}", if fine { host } else { "localhost" })
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let private = Router::new()
+        .route("/me", get(me))
+        .route("/targets", get(targets))
+        .route("/packages", get(packages))
+        .route("/packages/{name}", get(package).put(save_package))
+        .route("/overrides", get(overrides).put(save_overrides))
+        .route("/builds", get(builds).post(start_build))
+        .route("/builds/{id}", get(build))
+        .route("/builds/{id}/cancel", post(cancel))
+        .route("/builds/{id}/rerun", post(rerun))
+        .route("/builds/{id}/publish", post(publish))
+        .route("/builds/{id}/logs/{target}", get(log))
+        .route("/sessions", get(sessions).post(start_session))
+        .route("/sessions/{id}", get(session))
+        .route("/sessions/{id}/message", post(say))
+        .route("/sessions/{id}/{action}", post(session_action))
+        .route("/repos", get(repos))
+        .route("/recheck", post(recheck))
+        .layer(middleware::from_fn_with_state(app.clone(), authenticate));
+    let api = private.route("/login", post(login)).route("/logout", post(logout)).fallback(|| async { not_found("endpoint") });
+    Router::new()
+        .nest("/api", api)
+        .route("/key.asc", get(key))
+        .route("/repo/{*path}", get(repo_file))
+        .fallback(web)
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+async fn authenticate(State(app): S, r: Request, next: Next) -> Response {
+    if !app.authorized(r.headers()) {
+        return ApiError(StatusCode::UNAUTHORIZED, "sign in first".into()).into_response();
+    }
+    let mut resp = next.run(r).await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn security_headers(r: Request, next: Next) -> Response {
+    let mut resp = next.run(r).await;
+    for (k, v) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "same-origin"),
+        (
+            "content-security-policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+        ),
+    ] {
+        resp.headers_mut().insert(k, HeaderValue::from_static(v));
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct Login {
+    token: String,
+}
+
+async fn login(State(app): S, h: HeaderMap, Json(q): Json<Login>) -> Result<Response, ApiError> {
+    if sha256(q.token.trim().as_bytes()) != sha256(app.token.as_bytes()) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong token".into()));
+    }
+    let secure = if app.public_url(&h).starts_with("https://") { "; Secure" } else { "" };
+    let c = format!("{COOKIE}={}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict{secure}", app.cookie());
+    Ok(([(header::SET_COOKIE, c)], Json(json!({"ok": true}))).into_response())
+}
+
+async fn logout() -> Response {
+    let c = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+    ([(header::SET_COOKIE, c)], Json(json!({"ok": true}))).into_response()
+}
+
+async fn me(State(app): S) -> Json<Value> {
+    Json(json!({"model": app.harness.llm.model, "llm": app.harness.llm.enabled()}))
+}
+
+async fn targets(State(app): S) -> Json<Value> {
+    let view = |t: &Target| json!({"id": t.id, "release": t.release, "distro": t.distro, "arch": t.arch, "format": t.builder.format, "native": t.arch == native_arch()});
+    Json(app.targets.iter().map(view).collect())
+}
+
+#[derive(Serialize)]
+struct PackageView {
+    name: String,
+    version: String,
+    release: u32,
+    summary: String,
+    homepage: String,
+    error: Option<String>,
+    last_build: Option<Build>,
+    published: Vec<Published>,
+    manifest: String,
+}
+
+fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
+    let manifest = app.store.manifest(name)?.ok_or_else(|| not_found("package"))?;
+    let parsed = Manifest::parse(&manifest);
+    let mut published: Vec<Published> = app.repo.list().into_values().flatten().filter(|p| p.package == name).collect();
+    published.sort_by(|a, b| a.target.cmp(&b.target));
+    let m = parsed.as_ref().ok();
+    Ok(PackageView {
+        name: name.into(),
+        version: m.map(|m| m.version.clone()).unwrap_or_default(),
+        release: m.map_or(0, |m| m.release),
+        summary: m.map(|m| m.summary.clone()).unwrap_or_default(),
+        homepage: m.map(|m| m.homepage.clone()).unwrap_or_default(),
+        error: parsed.as_ref().err().map(|e| e.to_string()),
+        last_build: app.builds.list(Some(name)).into_iter().find(|b| b.session.is_none()),
+        published,
+        manifest,
+    })
+}
+
+async fn packages(State(app): S) -> Api<Vec<PackageView>> {
+    let names = app.store.names()?;
+    let views = names.iter().map(|n| {
+        let mut v = package_view(&app, n)?;
+        v.manifest.clear();
+        Ok(v)
+    });
+    Ok(Json(views.collect::<Result<_, ApiError>>()?))
+}
+
+async fn package(State(app): S, Path(name): Path<String>) -> Api<PackageView> {
+    Ok(Json(package_view(&app, &name)?))
+}
+
+#[derive(Deserialize)]
+struct Save {
+    /// The text the edit started from.
+    base: String,
+    text: String,
+}
+
+async fn save_package(State(app): S, Path(name): Path<String>, Json(q): Json<Save>) -> Api {
+    app.store.save_manifest(&name, &q.base, &q.text)?;
+    ok()
+}
+
+async fn overrides(State(app): S) -> Api {
+    Ok(Json(json!({"text": app.store.overrides()?})))
+}
+
+async fn save_overrides(State(app): S, Json(q): Json<Save>) -> Api {
+    app.store.save_overrides(&q.base, &q.text)?;
+    ok()
+}
+
+async fn builds(State(app): S, Query(q): Query<BTreeMap<String, String>>) -> Json<Vec<Build>> {
+    Json(app.builds.list(q.get("package").map(String::as_str)))
+}
+
+async fn build(State(app): S, Path(id): Path<String>) -> Api<Build> {
+    app.builds.get(&id).map(Json).ok_or_else(|| not_found("build"))
+}
+
+#[derive(Deserialize)]
+struct StartBuild {
+    package: String,
+    targets: Vec<String>,
+    #[serde(default)]
+    publish: bool,
+}
+
+async fn start_build(State(app): S, Json(q): Json<StartBuild>) -> Api<Build> {
+    if q.targets.is_empty() {
+        return Err(anyhow!("select at least one target").into());
+    }
+    Ok(Json(app.builds.start(BuildRequest {
+        recipe: app.store.recipe(&q.package)?,
+        targets: select(&app.targets, &q.targets, &[])?,
+        reason: "started by hand".into(),
+        session: None,
+        publish: q.publish,
+        keep: None,
+    })?))
+}
+
+async fn cancel(State(app): S, Path(id): Path<String>) -> Api {
+    if !app.builds.cancel(&id) {
+        return Err(anyhow!("the build is not running").into());
+    }
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Rerun {
+    /// Keep the targets that passed, if the recipe has not changed since.
+    failed: bool,
+}
+
+async fn rerun(State(app): S, Path(id): Path<String>, Json(q): Json<Rerun>) -> Api<Build> {
+    let b = app.builds.get(&id).ok_or_else(|| not_found("build"))?;
+    if !b.status.done() {
+        return Err(anyhow!("the build is still running").into());
+    }
+    let old = Recipe { manifest: b.manifest.clone(), overrides: b.overrides.clone() };
+    let recipe = if b.session.is_some() { old.clone() } else { app.store.recipe(&b.package)? };
+    let names: Vec<String> = b.targets.iter().map(|t| t.id.clone()).collect();
+    let keep = (q.failed && b.published_at.is_none() && recipe == old).then(|| b.clone());
+    Ok(Json(app.builds.start(BuildRequest {
+        recipe,
+        targets: select(&app.targets, &names, &[])?,
+        reason: format!("rerun of {}", b.id),
+        session: b.session,
+        publish: b.auto_publish,
+        keep,
+    })?))
+}
+
+async fn publish(State(app): S, Path(id): Path<String>) -> Api {
+    // Finish even if the browser goes away.
+    let builds = app.builds.clone();
+    tokio::spawn(async move { builds.publish(&id).await }).await.context("publish")??;
+    ok()
+}
+
+/// A log as plain text, or with ?follow=1 as server-sent events that keep up with it.
+async fn log(
+    State(app): S,
+    Path((id, target)): Path<(String, String)>,
+    Query(q): Query<BTreeMap<String, String>>,
+    h: HeaderMap,
+) -> Result<Response, ApiError> {
+    let done = {
+        let (app, id, target) = (app.clone(), id.clone(), target.clone());
+        move || app.builds.get(&id)?.targets.into_iter().find(|t| t.id == target).map(|t| t.status.done())
+    };
+    if done().is_none() {
+        return Err(not_found("log"));
+    }
+    let file = app.builds.log_path(&id, &target);
+    if !q.contains_key("follow") {
+        let b = tokio::fs::read(&file).await.unwrap_or_default();
+        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], b).into_response());
+    }
+    // A reconnecting browser sends the last event id, which is the byte offset.
+    let mut offset: u64 = h.get("last-event-id").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
+    let stream = async_stream::stream! {
+        loop {
+            // Asked before reading, so nothing written in between is lost.
+            let finished = done().unwrap_or(true);
+            while let Ok(chunk) = read_at(&file, offset, 256 << 10) && !chunk.is_empty() {
+                offset += chunk.len() as u64;
+                // Base64, because a chunk can end inside a UTF-8 character.
+                let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
+                yield Ok::<_, Infallible>(Event::default().id(offset.to_string()).data(data));
+            }
+            if finished {
+                yield Ok(Event::default().event("end").data("end"));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+}
+
+fn read_at(file: &FsPath, offset: u64, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(file)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut b = Vec::new();
+    f.take(max).read_to_end(&mut b)?;
+    Ok(b)
+}
+
+async fn sessions(State(app): S) -> Json<Value> {
+    Json(json!(app.harness.list()))
+}
+
+#[derive(Deserialize)]
+struct StartSession {
+    kind: String,
+    package: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    build: Option<String>,
+}
+
+async fn start_session(State(app): S, Json(q): Json<StartSession>) -> Api {
+    let s = match q.kind.as_str() {
+        "import" => app.harness.start_import(&q.package, &q.goal)?,
+        "tune" => app.harness.start_tune(&q.package, &q.goal, q.build.as_deref())?,
+        _ => return Err(anyhow!("kind must be tune or import").into()),
+    };
+    Ok(Json(json!(s)))
+}
+
+async fn session(State(app): S, Path(id): Path<String>) -> Api {
+    let s = app.harness.get(&id).ok_or_else(|| not_found("session"))?;
+    let risks = risks(&s.base_manifest, &s.manifest);
+    Ok(Json(json!({"session": s, "risks": risks})))
+}
+
+#[derive(Deserialize)]
+struct Say {
+    text: String,
+}
+
+async fn say(State(app): S, Path(id): Path<String>, Json(q): Json<Say>) -> Api {
+    if q.text.trim().is_empty() {
+        return Err(anyhow!("empty message").into());
+    }
+    app.harness.say(&id, q.text.trim())?;
+    ok()
+}
+
+async fn session_action(State(app): S, Path((id, action)): Path<(String, String)>) -> Api {
+    match action.as_str() {
+        "stop" if app.harness.stop(&id) => {}
+        "stop" => return Err(anyhow!("the session is not running").into()),
+        "apply" => app.harness.apply(&id)?,
+        "discard" => app.harness.discard(&id)?,
+        _ => return Err(not_found("action")),
+    }
+    ok()
+}
+
+async fn repos(State(app): S, h: HeaderMap) -> Json<Value> {
+    let url = app.public_url(&h);
+    let published = app.repo.list();
+    let mut views: Vec<Value> = Vec::new();
+    for t in app.targets.iter() {
+        if let Some(v) = views.iter_mut().find(|v| v["release"] == t.release) {
+            v["arches"].as_array_mut().into_iter().for_each(|a| a.push(json!(t.arch)));
+            continue;
+        }
+        let fill =
+            |s: &str| s.replace("{url}", &url).replace("{release}", &t.release).replace("{fingerprint}", &app.signer.fingerprint);
+        views.push(json!({
+            "release": t.release, "arches": [t.arch], "setup": fill(&t.builder.setup),
+            "install": t.builder.setup_install.trim(), "packages": published.get(&t.release).cloned().unwrap_or_default(),
+        }));
+    }
+    Json(json!({"fingerprint": app.signer.fingerprint, "key_url": format!("{url}/key.asc"), "repos": views}))
+}
+
+async fn recheck(State(app): S) -> Api {
+    app.recheck.notify_one();
+    ok()
+}
+
+async fn key(State(app): S) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/pgp-keys")], app.signer.public.clone())
+}
+
+/// Streams a repository file. Metadata must not be cached next to newer signatures.
+async fn repo_file(State(app): S, Path(path): Path<String>) -> Result<Response, ApiError> {
+    let plain = |c: &str| !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', '\0']);
+    if !path.split('/').all(plain) {
+        return Err(not_found("file"));
+    }
+    let file: PathBuf = app.repo.live().join(&path);
+    let f = tokio::fs::File::open(&file).await.map_err(|_| not_found("file"))?;
+    let meta = f.metadata().await.map_err(|_| not_found("file"))?;
+    if !meta.is_file() {
+        return Err(not_found("file"));
+    }
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(f));
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+        (header::CONTENT_LENGTH, meta.len().to_string()),
+        (header::CACHE_CONTROL, "no-cache".to_string()),
+    ];
+    Ok((headers, body).into_response())
+}
+
+/// The built web app. Unknown paths get index.html, because the app routes itself.
+async fn web(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let (name, file) = match Web::get(path) {
+        Some(f) if !path.is_empty() => (path, f),
+        _ => match Web::get("index.html") {
+            Some(f) => ("index.html", f),
+            None => return (StatusCode::NOT_FOUND, "the web UI is not built: run yarn build in web/").into_response(),
+        },
+    };
+    let mime = mime_guess::from_path(name).first_or_octet_stream().to_string();
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache.into())], file.data.into_owned()).into_response()
+}

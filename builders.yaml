@@ -1,5 +1,5 @@
-# How to build native packages for each distro. Adding a release, or a distro that
-# derives from a known one, needs no Go code.
+# How to build native packages for each distro. Everything that knows about a package
+# format lives here, so adding a release, a distro or even a format needs no code.
 #
 # inherit  takes every field from another builder; fields set here replace it.
 #          Dependency overrides follow the same chain.
@@ -13,15 +13,26 @@
 # resolve  prints "<capability>\t<package>" for each capability in "$@"
 # env      sets compiler flags and LIBDIR before the build
 # scan     prints runtime dependencies of the ELF files in "$@", one per line
+# pack     builds one package file into /out from the tree in /stage, using the variables
+#          NAME VERSION RELEASE SUMMARY DESCRIPTION SECTION HOMEPAGE LICENSE MAINTAINER
+#          MACHINE and the files /meta/{requires,recommends,suggests}, one
+#          "name<TAB>reason" per line
 # test     installs the package file "$1" into a clean image
+# index    writes repository metadata to /out for the packages in /repo;
+#          $ARCHES holds Docker names (amd64), $MACHINES uname names (x86_64)
+#
+# rebuild    appended to the release when the same version is built again. Without
+#            it the release number itself goes up (pacman wants an integer).
+# repo_path  where packages live in the repository; {machine} is the uname name
+# sign       files to sign after indexing: glob, mode (clearsign|armor|binary) and
+#            the signature's file name, {name} being the signed file's
+# setup      what users run to add the repository
 deb:
-  format: deb # nfpm packager
+  format: deb
   license_dir: /usr/share/doc
-  optional_reasons: false # "pkg: why" in optional dependencies
-  long_description: true
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
-    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file && apt-file update
+    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils && apt-file update
   install: |
     apt-get install -y --no-install-recommends "$@"
   resolve: |
@@ -44,17 +55,58 @@ deb:
     printf 'Source: x\n\nPackage: x\nArchitecture: any\n' > debian/control
     out=$(dpkg-shlibdeps -O "$@")
     printf '%s\n' "$out" | sed -n 's/^shlibs:Depends=//p' | sed 's/, /\n/g'
+  pack: |
+    arch=$(dpkg --print-architecture)
+    cp -a /stage /tmp/root && cd /tmp/root
+    join() { cut -f1 "/meta/$2" | paste -sd, | sed "s/,/, /g;s/^./$1: &/"; }
+    size=$(du -sk --apparent-size . | cut -f1)
+    find . -type f -printf '%P\0' | sort -z | xargs -0 -r md5sum > /tmp/md5sums
+    mkdir DEBIAN && mv /tmp/md5sums DEBIAN/
+    if [ -d etc ]; then find etc -type f -printf '/%p\n' > DEBIAN/conffiles; fi
+    {
+      printf 'Package: %s\nVersion: %s-%s\nArchitecture: %s\n' "$NAME" "$VERSION" "$RELEASE" "$arch"
+      printf 'Maintainer: %s\nInstalled-Size: %s\nSection: %s\nPriority: optional\n' "$MAINTAINER" "$size" "$SECTION"
+      join Depends requires; join Recommends recommends; join Suggests suggests
+      [ -z "$HOMEPAGE" ] || printf 'Homepage: %s\n' "$HOMEPAGE"
+      printf 'Description: %s\n' "$SUMMARY"
+      [ -z "$DESCRIPTION" ] || printf '%s\n' "$DESCRIPTION" | sed 's/^$/./;s/^/ /'
+    } > DEBIAN/control
+    chmod 755 DEBIAN && chmod 644 DEBIAN/*
+    dpkg-deb --root-owner-group --build . "/out/${NAME}_${VERSION}-${RELEASE}_$arch.deb"
   test: |
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y --no-install-recommends "$1"
+  rebuild: "+b{n}"
+  repo_path: pool
+  index: |
+    cd /repo
+    for a in $ARCHES; do
+      d=/out/dists/stable/main/binary-$a
+      mkdir -p "$d"
+      apt-ftparchive --arch "$a" packages pool > "$d/Packages"
+      gzip -9nk "$d/Packages"
+    done
+    cd /out/dists/stable
+    apt-ftparchive -o APT::FTPArchive::Release::Origin=packager -o APT::FTPArchive::Release::Label=packager \
+      -o APT::FTPArchive::Release::Suite=stable -o APT::FTPArchive::Release::Codename=stable \
+      -o APT::FTPArchive::Release::Components=main -o "APT::FTPArchive::Release::Architectures=$ARCHES" \
+      release . > /tmp/Release
+    mv /tmp/Release Release
+  sign:
+    - {glob: dists/stable/Release, mode: clearsign, to: InRelease}
+    - {glob: dists/stable/Release, mode: armor, to: Release.gpg}
+  setup: |
+    sudo install -d /etc/apt/keyrings
+    curl -fsSL {url}/key.asc | sudo tee /etc/apt/keyrings/packager.asc > /dev/null
+    echo "deb [signed-by=/etc/apt/keyrings/packager.asc] {url}/repo/{release} stable main" | sudo tee /etc/apt/sources.list.d/packager.list
+    sudo apt-get update
+  setup_install: sudo apt-get install {package}
 
 rpm:
-  format: rpm # nfpm packager
+  format: rpm
   license_dir: /usr/share/licenses
-  optional_reasons: false # "pkg: why" in optional dependencies
-  long_description: true
   base: |
-    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build file diffutils findutils tar gzip xz bzip2 patch
+    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build createrepo_c file diffutils findutils tar gzip xz bzip2 patch
   install: |
     dnf install -y --setopt=install_weak_deps=False "$@"
   resolve: |
@@ -74,14 +126,50 @@ rpm:
     export LIBDIR=$(rpm -E '%{_libdir}')
   scan: |
     for f; do /usr/lib/rpm/elfdeps --requires "$f"; done | sort -u
+  pack: |
+    esc() { printf '%s' "$1" | sed 's/%/%%/g'; }
+    {
+      printf '%%global debug_package %%{nil}\n%%global __os_install_post %%{nil}\n%%global _build_id_links none\n%%global _buildhost packager\n'
+      printf 'Name: %s\nVersion: %s\nRelease: %s\n' "$NAME" "$VERSION" "$RELEASE"
+      printf 'Summary: %s\nLicense: %s\nPackager: %s\n' "$(esc "$SUMMARY")" "$(esc "$LICENSE")" "$(esc "$MAINTAINER")"
+      [ -z "$HOMEPAGE" ] || printf 'URL: %s\n' "$(esc "$HOMEPAGE")"
+      echo 'AutoReq: no' # we scanned already; provides are still generated
+      cut -f1 /meta/requires | sed 's/^/Requires: /'
+      cut -f1 /meta/recommends | sed 's/^/Recommends: /'
+      cut -f1 /meta/suggests | sed 's/^/Suggests: /'
+      printf '%%description\n%s\n' "$(esc "${DESCRIPTION:-$SUMMARY}")"
+      printf '%%install\nmkdir -p %%{buildroot}\ncp -a /stage/. %%{buildroot}/\n%%files\n%%defattr(-,root,root,-)\n'
+      cd /stage
+      find . -mindepth 1 -type d -name "$NAME" -printf '%%dir "/%P"\n' | sed 's/^%%/%/'
+      find . \( -type f -o -type l \) -printf '/%P\n' | sort | sed 's/%/%%/g;s/.*/"&"/;s|^"/etc/|%config(noreplace) &|;s|^"/usr/share/licenses/|%license &|;s|^"/usr/share/doc/|%doc &|'
+    } > /tmp/x.spec
+    rpmbuild -bb --target "$MACHINE" --define '_topdir /tmp/rpm' --define '_rpmdir /out' --define '_rpmfilename %{name}-%{version}-%{release}.%{arch}.rpm' /tmp/x.spec
   test: |
     dnf install -y --setopt=install_weak_deps=False "$1"
+  rebuild: ".{n}"
+  repo_path: "{machine}"
+  index: |
+    for m in $MACHINES; do
+      mkdir -p "/repo/$m" "/out/$m"
+      createrepo_c --outputdir "/out/$m" "/repo/$m"
+    done
+  sign:
+    - {glob: "*/repodata/repomd.xml", mode: armor, to: "{name}.asc"}
+  setup: |
+    sudo tee /etc/yum.repos.d/packager.repo > /dev/null << 'EOF'
+    [packager]
+    name=packager
+    baseurl={url}/repo/{release}/$basearch
+    enabled=1
+    gpgcheck=1
+    repo_gpgcheck=1
+    gpgkey={url}/key.asc
+    EOF
+  setup_install: sudo dnf install {package}
 
 pacman:
-  format: archlinux # nfpm packager
+  format: pacman
   license_dir: /usr/share/licenses
-  optional_reasons: true # "pkg: why" in optional dependencies
-  long_description: false
   base: |
     RUN pacman -Syu --noconfirm --needed base-devel && pacman -Fy
   install: |
@@ -107,11 +195,50 @@ pacman:
       readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r so; do
         p=$(awk -v s="$so" '$1==s && $2=="=>" {print $3}' /tmp/ldd)
         [ -n "$p" ] || p=/usr/lib/$so
-        pacman -Qqo "$(realpath "$p")"
+        pkg=$(pacman -Qqo "$(realpath "$p")")
+        # Prefer "libfoo.so=6-64" when the package declares it: pacman then refuses an
+        # upgrade that would break us, instead of breaking us.
+        LC_ALL=C pacman -Qi "$pkg" | sed -n 's/^Provides *: //p' | tr -s ' ' '\n' > /tmp/provides
+        want="${so%%.so*}.so=${so##*.so.}-64"
+        if grep -Fxq "$want" /tmp/provides; then echo "$want"; fi
+        echo "$pkg"
       done
     done | sort -u
+  pack: |
+    cp -a /stage /tmp/root && cd /tmp/root
+    size=$(du -sb --apparent-size . | cut -f1)
+    {
+      printf 'pkgname = %s\npkgbase = %s\nxdata = pkgtype=pkg\npkgver = %s-%s\n' "$NAME" "$NAME" "$VERSION" "$RELEASE"
+      printf 'pkgdesc = %s\nurl = %s\nbuilddate = %s\npackager = %s\n' "$SUMMARY" "$HOMEPAGE" "$(date +%s)" "$MAINTAINER"
+      printf 'size = %s\narch = %s\nlicense = %s\n' "$size" "$MACHINE" "$LICENSE"
+      if [ -d etc ]; then find etc -type f -printf 'backup = %p\n'; fi
+      cut -f1 /meta/requires | sed 's/^/depend = /'
+      cat /meta/recommends /meta/suggests | sed 's/\t$//;s/\t/: /;s/^/optdepend = /'
+    } > .PKGINFO
+    export LC_ALL=C
+    bsdtar -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' .PKGINFO *
+    bsdtar -cf - .PKGINFO .MTREE * | zstd -q -T0 -12 -o "/out/$NAME-$VERSION-$RELEASE-$MACHINE.pkg.tar.zst"
   test: |
     pacman -Syu --noconfirm && pacman -U --noconfirm "$1"
+  repo_path: "{machine}"
+  index: |
+    shopt -s nullglob
+    for m in $MACHINES; do
+      mkdir -p "/out/$m"
+      repo-add "/out/$m/packager.db.tar.gz" "/repo/$m"/*.pkg.tar.zst
+      cd "/out/$m"
+      for f in db files; do rm -f "packager.$f"; mv "packager.$f.tar.gz" "packager.$f"; done
+    done
+  sign:
+    - {glob: "*/*.pkg.tar.zst", mode: binary, to: "{name}.sig"}
+    - {glob: "*/packager.db", mode: binary, to: "{name}.sig"}
+    - {glob: "*/packager.files", mode: binary, to: "{name}.sig"}
+  setup: |
+    curl -fsSL {url}/key.asc | sudo pacman-key --add -
+    sudo pacman-key --lsign-key {fingerprint}
+    printf '\n[packager]\nSigLevel = Required\nServer = {url}/repo/{release}/$arch\n' | sudo tee -a /etc/pacman.conf > /dev/null
+    sudo pacman -Sy
+  setup_install: sudo pacman -S {package}
 
 debian:
   inherit: deb

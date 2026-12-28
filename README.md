@@ -1,34 +1,91 @@
 # packager
 
-One manifest in, native packages out: Debian 13, Ubuntu 24.04 and 26.04, Fedora 45 and Arch (x86_64).
+One YAML manifest in, native packages and signed repositories out: Debian, Ubuntu, Fedora
+and Arch, across distro releases and CPU architectures (amd64 and arm64).
 
-    go build -o packager .
-    ./packager packages/tmux/package.yaml           # build everything
-    ./packager -targets arch,fedora-45 <manifest>
-    ./packager -fix 3 <manifest>                    # let the agent repair the recipe
+- **Builds** run in Docker, one container per target, with no network during the build.
+- **Web UI** with live logs, reruns, publishing and an editor for the manifests.
+- **Tuning harness**: a built-in LLM agent loop that reads logs and sources, edits a draft of
+  the YAML, reruns builds, and saves the draft once it passes. Publishing is always up to you.
+- **Repositories** for apt, dnf and pacman, signed with your key and served over HTTP.
 
-Needs Docker. `-fix` also needs the `claude` CLI, and sends it the manifest, the overrides and the end of the failing logs.
+## Run
 
-## How it works
+    cp .env.example .env      # optional: add an LLM key for the harness
+    docker compose up -d --build
+    docker compose logs packager | grep token
 
-Build deps are capabilities (`pkgconfig(x)`, `cmd(x)`, `header(x.h)`), not package names. Per target:
+Then open http://localhost:8080 and sign in with the token.
 
-1. look up which package provides each capability; ambiguous or missing is an error
-2. install them, then check each capability really is there
-3. build as non-root with no network, using the distro's own compiler flags
-4. derive runtime deps from the ELF files (`dpkg-shlibdeps`, `elfdeps`, `pacman -Qo`)
-5. pack with nfpm, install in a clean distro image, run the manifest's tests
+The container needs the Docker socket to start builds. **That socket is equivalent to root on
+the host**, and anyone with the admin token can run build scripts, so keep the port private.
+Only `/repo/` and `/key.asc` are meant for the public; put those behind your HTTPS proxy.
+Building for a foreign architecture needs QEMU's binfmt handlers on the host.
 
-Finally the linked libraries and file lists are compared across targets, and any difference fails the run.
+Without Docker Compose:
 
-`overrides.yaml` holds capability-to-package fixes shared by all manifests.
+    (cd web && yarn && yarn build)
+    cargo run --release -- serve
+    cargo run --release -- build packages/tmux/package.yaml --targets arch,fedora-45
 
-## What the agent may do
+## Manifest
 
-Add a `build_requires` capability or an override. It has no tools, and its patch is validated before being applied.
-Anything else (flags, tests, source, dropped features) is reported as needing a human.
+See `packages/htop/package.yaml`. Build dependencies are capabilities, not package names:
+`pkgconfig(x)`, `cmd(x)`, `header(x.h)`. For every target the build
+
+1. looks up which package provides each capability; missing or ambiguous is an error
+2. installs them and checks that each capability really is there
+3. compiles as non-root, offline, with the distro's own compiler flags
+4. finds runtime dependencies in the ELF files
+5. packs with the distro's own tools
+6. installs the package in a clean image and runs the manifest's tests
+
+Then linked libraries and file lists are compared between targets. A difference fails the
+build, because it usually means a feature silently went missing somewhere.
+
+`runtime:` lists what scanning cannot see, such as libraries opened with `dlopen`.
+`overrides.yaml` maps a capability to a package where lookup is ambiguous or wrong.
+
+## Distros
+
+Everything distro-specific is in `builders.yaml`. Builders inherit, so a new release is one
+word and a derived distro a few lines:
+
+    ubuntu:
+      inherit: debian
+      image: ubuntu:{release}
+      suffix: ~ubuntu{release}
+      releases: ["24.04", "26.04"]
+
+## Tuning harness
+
+The loop is part of this program and talks to any OpenAI-compatible API:
+
+| Variable | Default |
+|---|---|
+| `PACKAGER_LLM_KEY` | none, the harness is off |
+| `PACKAGER_LLM_URL` | `https://api.kimi.ai/coding/v1` |
+| `PACKAGER_LLM_MODEL` | `k3.2-flash` |
+
+It sends the model the manifest, overrides, and the logs and source files it asks for. The
+agent edits a draft, and can save it only after exactly that draft passed on every native
+target. Otherwise you decide whether to apply it. The review screen points out edits to
+tests, sources, build steps and comparison rules. Earlier versions are kept in `history/`.
+Check your provider's terms before
+offering this to others: Kimi's coding plan is for personal, interactive use.
+
+## Keeping packages working
+
+Published packages are reinstalled and retested daily against the current distros. If one
+stops working, for example after a library's soname changed, it is rebuilt with a higher
+package release and published when it passes.
+
+## Data and backups
+
+All state is in the data directory (`/data` in the container). **Back up `keys/private.asc`**:
+without it every user has to trust a new key.
 
 ## Not supported yet
 
-Split packages, scripts/users/systemd units, setuid files, shared libraries for others to link against,
-non-ELF runtime deps, other architectures, signing and repository metadata.
+Split packages, install scripts, users, systemd units, setuid files, runtime dependencies of
+scripts, and 32-bit targets.
