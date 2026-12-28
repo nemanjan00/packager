@@ -52,6 +52,9 @@ pub struct Manifest {
     /// be installed next to them.
     #[serde(default)]
     pub instead_of: Vec<String>,
+    /// Also make one file that contains everything the program needs, such as an AppImage.
+    #[serde(default)]
+    pub bundle: Option<Bundle>,
     #[serde(default)]
     pub users: Vec<User>,
     /// Created at install time, for state and logs.
@@ -85,6 +88,13 @@ pub struct Source {
     /// Build and publish by itself whenever the branch has moved.
     #[serde(default)]
     pub nightly: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Bundle {
+    /// The program in /usr/bin it starts, by default the one named like the package.
+    pub command: Option<String>,
 }
 
 /// Where to look for new versions. GitHub sources need nothing here.
@@ -435,6 +445,18 @@ impl Manifest {
             check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
             let git_only = m.source.branch.is_some() || m.source.commit.is_some() || m.source.nightly;
             check(!git_only, "branch, commit and nightly are only for git sources".into());
+        }
+        if let Some(b) = &m.bundle {
+            check(b.command.as_deref().is_none_or(|c| FILE.is_match(c)), "bundle.command must be the name of a program".into());
+            let plain = m.services.is_empty()
+                && m.users.is_empty()
+                && m.directories.is_empty()
+                && m.permissions.is_empty()
+                && m.scripts.all().iter().all(|(_, s)| s.trim().is_empty());
+            check(
+                plain,
+                "a bundle is not installed, so it cannot have services, users, directories, permissions or scripts".into(),
+            );
         }
         for n in m.instead_of.iter().chain(m.packages.iter().flat_map(|p| &p.instead_of)) {
             check(NAME.is_match(n) && *n != m.name, format!("instead_of: bad package name {n:?}"));

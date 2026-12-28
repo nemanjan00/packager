@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::manifest::{Capability, Overrides};
+use crate::manifest::{Capability, Manifest, Overrides, SubPackage};
 
 pub const DEFAULT_BUILDERS: &str = include_str!("../builders.yaml");
 
@@ -41,6 +41,9 @@ pub struct Builder {
     pub minimum: String,
     /// What a module directory for one Python version depends on; {v} is it, {next} the one after.
     pub python_abi: Vec<String>,
+    pub label: String,
+    /// Packages contain what they need, for recipes that ask for it.
+    pub bundle: bool,
 }
 
 /// Signs the files matching `glob`, writing `to` next to each.
@@ -102,6 +105,16 @@ impl Target {
     /// Whether an `only:` list includes this target; an empty one includes all.
     pub fn is_in(&self, only: &[String]) -> bool {
         only.is_empty() || self.scopes().any(|s| only.iter().any(|o| o == s))
+    }
+
+    /// Whether recipes like this one are built here.
+    pub fn takes(&self, m: &Manifest) -> bool {
+        !self.builder.bundle || m.bundle.is_some()
+    }
+
+    /// The packages split off here. What contains everything is never split.
+    pub fn subs<'m>(&self, m: &'m Manifest) -> impl Iterator<Item = &'m SubPackage> {
+        m.packages.iter().filter(|p| !self.builder.bundle && self.is_in(&p.only))
     }
 
     pub fn lookup<'o>(&self, o: &'o Overrides, c: &Capability) -> Option<&'o str> {

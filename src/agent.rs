@@ -218,6 +218,7 @@ Then linked libraries and file lists are compared between targets; any differenc
 Manifest fields:
   name, version (quote it if it looks like a number), release (integer), summary (one line), description, section, homepage, license, maintainer
   source: {url, sha256}, or for packages that follow development {git: https URL, branch, commit, nightly: true}. Leave out version for git: it comes from the last tag, like 1.2.r45.gabc1234
+  bundle: {command: program} also makes an AppImage, on the targets called appimage. Only for programs, not for libraries or services. Libraries the program loads with dlopen are put in if they are listed as recommended. Programs that need files at fixed paths such as /usr/share/x do not work in one
   instead_of: [names] of packages this one provides and conflicts with, like [htop] for htop-git
   update: {url, pattern} finds new versions of sources that are not on GitHub: a page and a regular expression with one group. {ignore: true} turns it off
   license_files, docs: paths inside the source tree
@@ -235,7 +236,7 @@ Manifest fields:
     A script starts in the unpacked source. DESTDIR, LIBDIR, JOBS, NAME, VERSION and compiler flags are set. It must install into $DESTDIR with prefix /usr.
   runtime: {requires, recommends, suggests, ignore}: lists of {needs: capability or [alternatives], for: reason}
     Only for what scanning cannot see: dlopen'd libraries as soname(libx.so.1), commands as cmd(x), and so on. Interpreters, Python requirements and Perl modules are found automatically; ignore lists the ones that are not really needed
-  test: shell lines run in a clean image with only the package installed. $EMULATED is 1 under QEMU, where setuid programs and tracing do not work
+  test: shell lines run in a clean image with only the package installed. Installed files are at $ROOT/usr/..., where $ROOT is empty except for an AppImage. $EMULATED is 1 under QEMU, where setuid programs and tracing do not work
   compare: {equivalent_libs: [[liba, libb]], ignore_files: [globs]}
 Overrides map a capability to a package name for one scope: a distro (ubuntu also uses debian's), a release (debian-13) or a target. Use them only when lookup is ambiguous or wrong.
 
@@ -928,6 +929,7 @@ impl Harness {
 
     fn save_draft(&self, s: &Session) -> Result<()> {
         let draft = s.draft();
+        let manifest = Manifest::parse(&draft.manifest)?;
         let proven = |t: &Target| {
             s.builds
                 .iter()
@@ -938,7 +940,7 @@ impl Harness {
             .builds
             .targets
             .iter()
-            .filter(|t| t.arch == crate::target::native_arch() && !proven(t))
+            .filter(|t| t.arch == crate::target::native_arch() && t.takes(&manifest) && !proven(t))
             .map(|t| t.id.as_str())
             .collect();
         if !missing.is_empty() {

@@ -222,13 +222,17 @@ impl Builds {
     }
 
     /// Queues a build and returns at once.
-    pub fn start(self: &Arc<Self>, r: Request) -> Result<Build> {
+    pub fn start(self: &Arc<Self>, mut r: Request) -> Result<Build> {
         let manifest = Arc::new(Manifest::parse(&r.recipe.manifest)?);
         let overrides = Arc::new(parse_overrides(&r.recipe.overrides)?);
         let scopes: Vec<&str> = self.targets.iter().flat_map(|t| t.scopes()).collect();
         manifest.check_files(&r.recipe.files, &scopes)?;
         if r.targets.is_empty() {
             bail!("no targets selected");
+        }
+        r.targets.retain(|t| t.takes(&manifest));
+        if r.targets.is_empty() {
+            bail!("the recipe needs bundle: to be built for these targets");
         }
         let now = Utc::now();
         let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S"), random_id(3));
@@ -627,6 +631,9 @@ impl Builds {
 /// Remembers which packages a passed target used.
 fn learn(known: &Known, targets: &[Target], s: &TargetState) {
     let (Some(r), Some(t)) = (&s.result, targets.iter().find(|t| t.id == s.id)) else { return };
+    if t.builder.bundle {
+        return; // the names are those of the distro it is made on
+    }
     let names = if r.names.is_empty() { &r.build_deps } else { &r.names };
     known.proven(&t.release, names, s.finished.unwrap_or_default());
 }

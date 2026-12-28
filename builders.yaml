@@ -37,6 +37,11 @@
 # sign       files to sign after indexing: glob, mode (clearsign|armor|binary) and
 #            the signature's file name, {name} being the signed file's
 # setup      what users run to add the repository
+# label      how people write the distro's name, where that is not just a capital letter
+# bundle     packages contain what they need instead of depending on it. Only recipes with
+#            bundle: are built, never split; pack runs where the dependencies are installed
+#            and gets the program to start as $COMMAND. The test script sets $ROOT to
+#            where it unpacked the files
 deb:
   format: deb
   license_dir: /usr/share/doc
@@ -478,3 +483,127 @@ arch: # rolling, so no releases
   inherit: pacman
   image: archlinux:latest
   arches: [amd64]
+
+# One file for any distro with this glibc or a newer one, so it is built on an old release.
+appimage:
+  inherit: ubuntu
+  label: AppImage
+  bundle: true
+  format: appimage
+  image: ubuntu:22.04
+  suffix: ""
+  releases: []
+  arches: [amd64, arm64]
+  base: |
+    ENV DEBIAN_FRONTEND=noninteractive
+    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl autoconf automake libtool patchelf squashfs-tools curl && apt-file update
+    RUN set -e; case $(uname -m) in \
+        x86_64) sum=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d;; \
+        aarch64) sum=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444;; \
+      esac; \
+      curl -fsSL -o /opt/runtime "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$(uname -m)"; \
+      echo "$sum  /opt/runtime" | sha256sum -c
+  pack: |
+    app=/tmp/app; lib=$app/usr/lib/bundled
+    cp -a /stage $app && mkdir -p $lib
+    # Only of use for compiling against the package.
+    rm -rf $app/usr/include $app/usr/share/pkgconfig
+    find $app -name pkgconfig -type d -prune -exec rm -r {} +
+    find $app \( -name '*.a' -o -name '*.la' \) -delete
+    packages() { if [ -s "/meta/$1" ]; then cut -f1 "/meta/$1" | sed 's/[ |(].*//' | grep -v -e '-dev$' || true; fi; }
+    bad=$(for p in $(packages requires); do if dpkg -L "$p" | grep -Eq '^(/usr)?/s?bin/.'; then echo "$p"; fi; done)
+    if [ -n "$bad" ]; then echo "an AppImage cannot contain other programs, but this one needs:" $bad; exit 1; fi
+    [ -x "$app/usr/bin/$COMMAND" ] || { echo "bundle: there is no /usr/bin/$COMMAND"; exit 1; }
+    # What has to match the host: glibc, the C++ runtime, graphics drivers, sound and fonts.
+    # A shorter version of https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+    host='^(ld-linux.*|lib(c|m|dl|rt|pthread|resolv|util|anl|mvec|thread_db|nsl|nss_.*|BrokenLocale|stdc\+\+|gcc_s|GL|EGL|GLdispatch|GLX|OpenGL|glapi|gbm|drm|xcb|xcb-dri[23]|X11|X11-xcb|wayland-client|asound|jack|pipewire-0\.3|fontconfig|freetype|harfbuzz|fribidi|ICE|SM))\.so'
+    add() { # a library file, under the name programs load it by
+      local n; n=$(basename "$1")
+      if [[ $n =~ $host ]] || [ -e "$lib/$n" ]; then return; fi
+      cp -L "$1" "$lib/$n"; chmod 755 "$lib/$n"
+    }
+    # Libraries that are loaded with dlopen(), which the recipe lists as recommended.
+    for p in $(packages recommends); do
+      for f in $(dpkg -L "$p" | grep -E '/lib/([^/]+/)?lib[^/]*\.so\.[0-9]+$' || true); do add "$f"; done
+    done
+    elfs() { find $app/usr -type f -exec sh -c 'for f; do if head -c4 "$f" | grep -q "^.ELF"; then echo "$f"; fi; done' sh {} +; }
+    export LD_LIBRARY_PATH=$(find $app/usr/lib* -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)
+    elfs > /tmp/elfs
+    while read -r f; do
+      ldd "$f" > /tmp/ldd 2>&1 || { grep -q 'not a dynamic' /tmp/ldd && continue; cat /tmp/ldd; exit 1; }
+      if grep 'not found' /tmp/ldd; then exit 1; fi
+      for l in $(awk '$2 == "=>" { print $3 }' /tmp/ldd); do case $l in $app/*) ;; *) add "$l";; esac; done
+    done < /tmp/elfs
+    unset LD_LIBRARY_PATH
+    # The app's own library directories, then the bundled one, relative to each file. RPATH
+    # and not RUNPATH, because it also counts for dlopen() and what libraries load. Unlike
+    # LD_LIBRARY_PATH it does not leak into other programs that get started.
+    dirs=$({ find $app/usr/lib* -name 'lib*.so*' -printf '%h\n'; echo $lib; } | sort -u)
+    for f in $(elfs); do
+      if ! readelf -d "$f" | grep -q NEEDED; then continue; fi
+      rpath=$(for d in $dirs; do printf '$ORIGIN/%s:' "$(realpath --relative-to="$(dirname "$f")" "$d")"; done)
+      patchelf --force-rpath --set-rpath "${rpath%:}" "$f"
+    done
+    # Licenses of what was bundled.
+    for f in $lib/*; do
+      if [ -e "$f" ]; then dpkg -S "*/$(basename "$f")" 2> /dev/null | cut -d: -f1; fi
+    done | sort -u | while read -r p; do
+      if [ -e "/usr/share/doc/$p/copyright" ]; then install -Dm644 "/usr/share/doc/$p/copyright" "$app/usr/share/doc/$p/copyright"; fi
+    done
+    desktop=$(find $app/usr/share/applications -name '*.desktop' 2> /dev/null | sort | head -1 || true)
+    if [ -n "$desktop" ]; then
+      cp "$desktop" "$app/$COMMAND.desktop"
+      icon=$(sed -n 's/^Icon=//p' "$desktop" | head -1)
+    else
+      icon=$COMMAND
+      printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=%s\nIcon=%s\nTerminal=true\nCategories=Utility;\n' \
+        "$NAME" "$SUMMARY" "$COMMAND" "$icon" > "$app/$COMMAND.desktop"
+    fi
+    image=$(find $app/usr/share/icons $app/usr/share/pixmaps \( -name "$icon.svg" -o -name "$icon.png" \) -printf '%s %p\n' 2> /dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)
+    if [ -n "$image" ]; then
+      cp -L "$image" "$app/$icon.${image##*.}"
+    else
+      image=x.svg
+      echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#5e6ad2"/><path d="M18 22l12 10-12 10M34 44h14" fill="none" stroke="#fff" stroke-width="5"/></svg>' > "$app/$icon.svg"
+    fi
+    ln -s "$icon.${image##*.}" $app/.DirIcon
+    # A link to the AppImage that is named after another program inside starts that one.
+    cat > $app/AppRun <<EOF
+    #!/bin/sh
+    here=\${APPDIR:-\$(dirname "\$(readlink -f "\$0")")}
+    name=\${ARGV0##*/}
+    if [ -z "\$name" ] || [ ! -x "\$here/usr/bin/\$name" ]; then name='$COMMAND'; fi
+    export PATH="\$PATH:\$here/usr/bin"
+    export XDG_DATA_DIRS="\$here/usr/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    exec "\$here/usr/bin/\$name" "\$@"
+    EOF
+    chmod 755 $app/AppRun
+    mksquashfs $app /tmp/app.squashfs -root-owned -noappend -no-progress -comp zstd -quiet
+    cat /opt/runtime /tmp/app.squashfs > "/out/$NAME-$VERSION-$RELEASE-$MACHINE.AppImage"
+  test: |
+    # The one library that every desktop has and minimal images do not.
+    apt-get update -qq && apt-get install -y --no-install-recommends libstdc++6
+    export APPIMAGE_EXTRACT_AND_RUN=1 # containers have no FUSE
+    for f; do
+      chmod 755 "$f"
+      rm -rf /opt/app && mkdir /opt/app
+      (cd /opt/app && "$f" --appimage-extract > /dev/null)
+      export ROOT=/opt/app/squashfs-root
+      for c in $ROOT/usr/bin/*; do ln -sf "$f" "/usr/local/bin/${c##*/}"; done
+    done
+  repo_path: "{machine}"
+  index: |
+    shopt -s nullglob
+    for m in $MACHINES; do
+      mkdir -p "/out/$m"
+      # Under a name that stays the same from one version to the next.
+      for f in "/repo/$m"/*.AppImage; do n=${f##*/}; cp "$f" "/out/$m/${n%-*-*-*}.AppImage"; done
+    done
+  sign:
+    - {glob: "*/*.AppImage", mode: armor, to: "{name}.asc"}
+  setup: |
+    curl -fsSL {url}/key.asc | gpg --import
+  setup_install: |
+    curl -fLO "{url}/repo/appimage/$(uname -m)/{package}.AppImage"
+    curl -fsSL "{url}/repo/appimage/$(uname -m)/{package}.AppImage.asc" | gpg --verify - {package}.AppImage
+    chmod +x {package}.AppImage

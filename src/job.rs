@@ -162,7 +162,7 @@ impl Job {
         let (clean, base) = self.docker.toolchain(&self.cache, t).await?;
 
         self.stage("resolve");
-        let subs: Vec<&Runtime> = m.packages.iter().filter(|p| t.is_in(&p.only)).map(|p| &p.runtime).collect();
+        let subs: Vec<&Runtime> = t.subs(m).map(|p| &p.runtime).collect();
         let mut wants: Vec<Vec<String>> = m.build_requires.iter().map(|c| vec![c.clone()]).collect();
         wants.extend(std::iter::once(&m.runtime).chain(subs).flat_map(|r| r.all()).map(|d| d.needs.clone()));
         let (mut names, mut own) = self.resolve(&base, &wants).await?;
@@ -225,7 +225,14 @@ impl Job {
             let runtime = part.sub.map_or(&m.runtime, |s| &s.runtime);
             let recommends = relations(&runtime.recommends, &names);
             let suggests = relations(&runtime.suggests, &names);
-            let file = self.pack(&base, part, &trees[i], &requires, &recommends, &suggests).await?;
+            let mut image = base.clone();
+            if t.builder.bundle {
+                // What would be dependencies elsewhere has to be there to be copied.
+                let name = |d: &String| d.split([' ', '|', '(']).next().unwrap_or_default().to_string();
+                let all = requires.iter().chain(recommends.iter().map(|(n, _)| n)).map(name).map(|n| (n.clone(), n));
+                image = self.install(&base, &all.collect(), &BTreeSet::new()).await?;
+            }
+            let file = self.pack(&image, part, &trees[i], &requires, &recommends, &suggests).await?;
             res.outputs.push(Output {
                 name: part.name.clone(),
                 file,
@@ -559,7 +566,8 @@ exit $rc"##;
         }
         script += "set +u\n";
         script += &self.target.builder.env;
-        script += "\nset -u\n";
+        // Not every distro sets all of these, and a build script may use any.
+        script += "\nset -u\nexport CPPFLAGS=\"${CPPFLAGS-}\" CFLAGS=\"${CFLAGS-}\" CXXFLAGS=\"${CXXFLAGS-}\" LDFLAGS=\"${LDFLAGS-}\"\n";
         let mut args = Vec::new();
         match &m.build {
             BuildSteps::Autotools { configure } => {
@@ -699,6 +707,7 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
             ("LICENSE", &m.license),
             ("MAINTAINER", &m.maintainer),
             ("MACHINE", t.machine()),
+            ("COMMAND", m.bundle.as_ref().and_then(|b| b.command.as_ref()).unwrap_or(&m.name)),
         ] {
             opts.extend(["-e".into(), format!("{k}={v}")]);
         }
@@ -772,8 +781,11 @@ install_files /tmp/new/*"#,
             let name = f.file_name().and_then(|n| n.to_str()).context("package file name")?;
             copy_in.push((f.clone(), format!("/tmp/{name}")));
         }
-        let mut script =
-            format!("{}\nexport LC_ALL=C.UTF-8 EMULATED={}\n", self.target.builder.test, u8::from(self.target.is_emulated()));
+        let mut script = format!(
+            "{}\nexport ROOT=\"${{ROOT-}}\" LC_ALL=C.UTF-8 EMULATED={}\n",
+            self.target.builder.test,
+            u8::from(self.target.is_emulated())
+        );
         // Each test gets its own shell, so exit codes and options stay separate.
         for t in &self.manifest.test {
             script += &format!("echo {}\nbash -euo pipefail -c {}\n", shell_quote(&format!("+ {t}")), shell_quote(t));

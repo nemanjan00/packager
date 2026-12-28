@@ -245,7 +245,7 @@ impl Part<'_> {
 /// first package with a matching pattern, and else to the main one.
 pub fn split<'m>(m: &'m Manifest, t: &Target, entries: Vec<Entry>) -> Result<Vec<Part<'m>>> {
     let mut parts = vec![Part { name: m.name.clone(), sub: None, entries: vec![], siblings: vec![] }];
-    for p in m.packages.iter().filter(|p| t.is_in(&p.only)) {
+    for p in t.subs(m) {
         let name = t.scopes().find_map(|s| p.names.get(s)).unwrap_or(&p.name).clone();
         if parts.iter().any(|q| q.name == name) {
             bail!("two packages are called {name} on {}", t.release);

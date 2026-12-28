@@ -137,7 +137,8 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     let overrides = Arc::new(manifest::parse_overrides(&overrides)?);
     let files = Arc::new(store::read_files(a.manifest.parent().unwrap_or(".".as_ref()))?);
     manifest.check_files(&files, &all.iter().flat_map(|t| t.scopes()).collect::<Vec<_>>())?;
-    let targets = select(all, &a.targets, &a.arch)?;
+    let mut targets = select(all, &a.targets, &a.arch)?;
+    targets.retain(|t| t.takes(&manifest));
     let work = PathBuf::from(".packager");
     let source = fetch::source(&work, &manifest.source, None).await?;
     let manifest = match &source.git {

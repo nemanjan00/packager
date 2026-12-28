@@ -593,7 +593,11 @@ async fn session_action(State(app): S, Path((id, action)): Path<(String, String)
 }
 
 /// "debian-13" -> "Debian 13"
-fn label(release: &str) -> String {
+fn label(app: &App, release: &str) -> String {
+    let own = app.targets.iter().find(|t| t.release == release || t.distro == release).map(|t| t.builder.label.as_str());
+    if let Some(own) = own.filter(|l| !l.is_empty()) {
+        return own.into();
+    }
     let mut words = release.replacen('-', " ", 1);
     if let Some(first) = words.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -602,7 +606,7 @@ fn label(release: &str) -> String {
 }
 
 /// What the public may know about a package: only what is in the repositories.
-fn catalog_entry(app: &App, name: &str) -> Option<Value> {
+fn catalog_entry(app: &App, name: &str, url: &str) -> Option<Value> {
     let published = app.repo.list();
     let of_package = |release: &str| published.get(release).into_iter().flatten().filter(|p| p.recipe() == name);
     let latest = published.values().flatten().filter(|p| p.recipe() == name).max_by_key(|p| p.published_at)?;
@@ -619,10 +623,10 @@ fn catalog_entry(app: &App, name: &str) -> Option<Value> {
             files.iter().filter_map(|p| Some(app.targets.iter().find(|t| t.id == p.target)?.arch.as_str())).collect();
         // Devel packages and the like, which people install by name when they need them.
         let extras: std::collections::BTreeSet<&str> = files.iter().map(|p| p.package.as_str()).filter(|n| *n != name).collect();
-        let install = t.builder.setup_install.trim().replace("{package}", name);
-        push_new(&mut distros, label(&t.distro));
+        let install = t.builder.setup_install.trim().replace("{package}", name).replace("{url}", url);
+        push_new(&mut distros, label(app, &t.distro));
         releases.push(json!({
-            "release": t.release, "label": label(&t.release), "install": install, "version": first.version,
+            "release": t.release, "label": label(app, &t.release), "install": install, "version": first.version,
             "arches": arches, "extras": extras,
         }));
     }
@@ -634,24 +638,26 @@ fn catalog_entry(app: &App, name: &str) -> Option<Value> {
     }))
 }
 
-async fn catalog(State(app): S) -> Json<Value> {
+async fn catalog(State(app): S, h: HeaderMap) -> Json<Value> {
+    let url = app.public_url(&h);
     let names: std::collections::BTreeSet<String> =
         app.repo.list().into_values().flatten().map(|p| p.recipe().to_string()).collect();
-    let packages: Vec<Value> = names.iter().filter_map(|n| catalog_entry(&app, n)).collect();
+    let packages: Vec<Value> = names.iter().filter_map(|n| catalog_entry(&app, n, &url)).collect();
     Json(json!({"count": packages.len(), "packages": packages}))
 }
 
-async fn catalog_package(State(app): S, Path(name): Path<String>) -> Api {
-    catalog_entry(&app, &name).map(Json).ok_or_else(|| not_found("package"))
+async fn catalog_package(State(app): S, Path(name): Path<String>, h: HeaderMap) -> Api {
+    catalog_entry(&app, &name, &app.public_url(&h)).map(Json).ok_or_else(|| not_found("package"))
 }
 
 /// How to add each repository that has something in it.
 async fn catalog_setup(state: S, h: HeaderMap) -> Json<Value> {
+    let app = state.0.clone();
     let Json(mut v) = repos(state, h).await;
     let mut out = Vec::new();
     for r in v["repos"].as_array().into_iter().flatten().filter(|r| r["packages"].as_array().is_some_and(|p| !p.is_empty())) {
         let release = r["release"].as_str().unwrap_or_default();
-        out.push(json!({"release": release, "label": label(release), "arches": r["arches"], "setup": r["setup"]}));
+        out.push(json!({"release": release, "label": label(&app, release), "arches": r["arches"], "setup": r["setup"]}));
     }
     let platforms: Vec<&str> = out.iter().filter_map(|r| r["label"].as_str()).collect();
     Json(
@@ -672,7 +678,7 @@ async fn repos(State(app): S, h: HeaderMap) -> Json<Value> {
             |s: &str| s.replace("{url}", &url).replace("{release}", &t.release).replace("{fingerprint}", &app.signer.fingerprint);
         views.push(json!({
             "release": t.release, "arches": [t.arch], "setup": fill(&t.builder.setup),
-            "install": t.builder.setup_install.trim(), "packages": published.get(&t.release).cloned().unwrap_or_default(),
+            "install": fill(t.builder.setup_install.trim()), "packages": published.get(&t.release).cloned().unwrap_or_default(),
         }));
     }
     Json(json!({"fingerprint": app.signer.fingerprint, "key_url": format!("{url}/key.asc"), "repos": views}))
