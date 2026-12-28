@@ -65,6 +65,7 @@ const api = {
 	sessionAction: (id, action) => client.post(path("sessions", id, action), {}),
 
 	getRepos: () => get("/repos"),
+	getDependencies: (release) => client.get(path("repos", release, "dependencies")),
 	recheck: () => client.post("/recheck", {})
 };
 

@@ -65,6 +65,18 @@ icons. The files live in `files/` next to the manifest, and `only:` limits one t
 `runtime:` lists what scanning cannot see, such as libraries opened with `dlopen`.
 `overrides.yaml` maps a capability to a package where lookup is ambiguous or wrong.
 
+## Recipes in git
+
+Manifests, their files and the overrides live in a git repository that the service keeps.
+Every save is a commit by the web UI or the agent, and every build records its commit.
+
+    git clone http://localhost:8080/recipes.git      # any user name, the token as password
+    git push                                         # shows up in the UI at once
+
+Set `PACKAGER_PUBLIC_RECIPES=true` to let anyone clone. Pushing always needs the token.
+
+![History of a package, with the changes of each commit](docs/screenshots/history.png)
+
 ## Distros
 
 Everything distro-specific is in `builders.yaml`. Builders inherit, so a new release is one
@@ -90,7 +102,7 @@ It sends the model the manifest, overrides, and the logs and source files it ask
 agent edits a draft, and can save it only after exactly that draft passed on every native
 target. Otherwise you decide whether to apply it. The review screen points out edits to
 tests, sources, build steps, patches and comparison rules, and to overrides that other
-packages share. Earlier versions are kept in `history/`.
+packages share.
 Check your provider's terms before
 offering this to others: Kimi's coding plan is for personal, interactive use.
 
@@ -100,6 +112,13 @@ offering this to others: Kimi's coding plan is for personal, interactive use.
 fill it. The browser router and the server both read it. The server answers a page request with
 the title, meta tags, a plain HTML version and the data already in place, so search engines see
 content and the app starts without extra requests. Public pages show only what is published.
+
+## Dependencies
+
+Every repository page has a dependency tree, from packages down to what they need or the other
+way round: which packages use a library, and so have to be rebuilt when it changes.
+
+![Which packages of a repository use each library](docs/screenshots/dependencies.png)
 
 ## Development
 
@@ -125,5 +144,5 @@ without it every user has to trust a new key.
 
 ## Not supported yet
 
-Split packages, shared libraries used by programs in the same package, install scripts, users,
-enabling systemd units, setuid files, runtime dependencies of scripts, and 32-bit targets.
+Split packages, install scripts, users, enabling systemd units, setuid files, runtime
+dependencies of scripts, and 32-bit targets.

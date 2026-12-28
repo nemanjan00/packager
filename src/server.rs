@@ -30,7 +30,7 @@ use crate::pages;
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
 use crate::store::{Conflict, Store};
-use crate::target::{Target, native_arch, select};
+use crate::target::{Target, native_arch, prefer_native, select};
 use crate::util::{push_new, sha256};
 
 pub struct App {
@@ -133,6 +133,7 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/sessions/{id}/message", post(say))
         .route("/sessions/{id}/{action}", post(session_action))
         .route("/repos", get(repos))
+        .route("/repos/{release}/dependencies", get(dependencies))
         .route("/recheck", post(recheck))
         .layer(middleware::from_fn_with_state(app, authenticate));
     private
@@ -616,6 +617,68 @@ async fn repos(State(app): S, h: HeaderMap) -> Json<Value> {
     Json(json!({"fingerprint": app.signer.fingerprint, "key_url": format!("{url}/key.asc"), "repos": views}))
 }
 
+/// Splits a dependency into its name and the rest: a version, or symbol versions.
+fn split_dependency(d: &str) -> (&str, &str) {
+    let at = if d.contains(".so") && d.contains('(') {
+        d.find('(') // rpm: libc.so.6(GLIBC_2.38)(64bit)
+    } else {
+        d.find(" (").or_else(|| d.find('=')) // deb: libc6 (>= 2.38), pacman: libcap.so=2-64
+    };
+    at.map_or((d, ""), |i| (&d[..i], d[i..].trim_start_matches([' ', '='])))
+}
+
+/// Merges entries with the same name: rpm lists one per symbol version.
+fn dependency_list<'d>(deps: impl IntoIterator<Item = &'d str>) -> Value {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, detail) in deps.into_iter().filter(|d| !d.starts_with("rtld(")).map(split_dependency) {
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, details)) => details.push(detail),
+            None => out.push((name, vec![detail])),
+        }
+    }
+    out.into_iter()
+        .map(|(name, details)| {
+            let shown = match details[..] {
+                [one] if !one.starts_with('(') || one.starts_with("(>") || one.starts_with("(<") || one.starts_with("(=") => one,
+                _ if name.contains(".so") => "",
+                _ => details[0],
+            };
+            json!({"name": name, "detail": shown})
+        })
+        .collect()
+}
+
+/// What the packages of one repository need, from the build that made them.
+async fn dependencies(State(app): S, Path(release): Path<String>) -> Api {
+    let targets: Vec<&Target> = app.targets.iter().filter(|t| t.release == release).collect();
+    if targets.is_empty() {
+        return Err(not_found("repository"));
+    }
+    let published = app.repo.list().remove(&release).unwrap_or_default();
+    let names: std::collections::BTreeSet<&str> = published.iter().map(|p| p.package.as_str()).collect();
+    let mut packages = Vec::new();
+    for name in names {
+        // Architectures hardly differ in this, so one of them stands for all.
+        let has = |t: &&&Target| published.iter().any(|p| p.package == name && p.target == t.id);
+        let Some(t) = prefer_native(targets.iter().filter(has).copied()) else { continue };
+        let Some(p) = published.iter().find(|p| p.package == name && p.target == t.id) else { continue };
+        let build = app.builds.get(&p.build);
+        let result = build.and_then(|b| b.targets.into_iter().find(|s| s.id == t.id)?.result);
+        let Some(r) = result else { continue };
+        let mut by_package: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (capability, package) in &r.build_deps {
+            by_package.entry(package).or_default().push(capability);
+        }
+        let build: Value = by_package.into_iter().map(|(n, c)| json!({"name": n, "detail": c.join(", ")})).collect();
+        let list = |v: &[String]| dependency_list(v.iter().map(String::as_str));
+        packages.push(json!({
+            "name": name, "version": p.version, "target": t.id, "runtime": list(&r.requires),
+            "recommends": list(&r.recommends), "suggests": list(&r.suggests), "build": build,
+        }));
+    }
+    Ok(Json(json!({"release": release, "packages": packages})))
+}
+
 async fn recheck(State(app): S) -> Api {
     app.recheck.notify_one();
     ok()
@@ -644,4 +707,20 @@ async fn repo_file(State(app): S, Path(path): Path<String>) -> Result<Response, 
         (header::CACHE_CONTROL, "no-cache".to_string()),
     ];
     Ok((headers, body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependencies_of_every_format() {
+        let show = |v: &[&str]| dependency_list(v.iter().copied()).to_string();
+        assert_eq!(
+            show(&["libc.so.6()(64bit)", "libc.so.6(GLIBC_2.38)(64bit)", "rtld(GNU_HASH)"]),
+            r#"[{"detail":"","name":"libc.so.6"}]"#
+        );
+        assert_eq!(show(&["libc6 (>= 2.38)"]), r#"[{"detail":"(>= 2.38)","name":"libc6"}]"#);
+        assert_eq!(show(&["libcap.so=2-64", "glibc"]), r#"[{"detail":"2-64","name":"libcap.so"},{"detail":"","name":"glibc"}]"#);
+    }
 }

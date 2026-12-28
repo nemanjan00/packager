@@ -6,14 +6,29 @@ harness that tunes the YAML and reruns builds, signing, and an HTTP server for t
 apt/dnf/pacman repos. The whole thing also runs in Docker.
 
 ## Status
-The engine, service, signing, repositories and harness are written in **Rust** (`src/`). The
-first prototype was Go; the owner dislikes Go, so do not bring it back. Packing uses each
-distro's own tools through `pack:` scripts in `builders.yaml`.
+Everything in the goal exists and was tested end to end: builds, web UI, live logs, tuning
+harness, signing, apt/dnf/pacman repositories, Docker image. See README.md.
+The program is **Rust** (`src/`) with the UI in `web/` (qrp, qrp-shadcdn). The first prototype
+was Go; the owner dislikes Go, so do not bring it back.
 Commit and push at every working milestone with `bin/push.sh` (it refuses to push secrets).
+
+Tested: htop, tmux and jq on 7 amd64 releases, installed from the served repositories with
+signature checks on (`test/repos.sh`); jq was imported by the agent from its name alone.
+htop also passed on arm64 (QEMU) with the Go prototype. **arm64 was not rerun since the port
+to Rust**, including `dpkg-deb`/`rpmbuild` packing.
+
+## Ideas, not started
+- Packages that depend on other packages from our own repository: build containers do not have
+  our repository enabled, so this does not work yet.
+- systemd units, users and install scripts; split packages.
+- Import 20 varied packages and count how many need a person: the number that decides whether
+  this is a product.
+- Native arm64 builder through a second Docker host.
+- Rebuild when a build dependency changes, not only when a published package breaks.
 
 ## Decisions for the service
 - **One binary**, subcommands `build` (today's CLI) and `serve`. State is plain
-  files under a data dir (`packages/`, `overrides.yaml`, `builds/<id>/`, `repo/`, `keys/`).
+  files under a data dir (`recipes/` as a git repository, `builds/<id>/`, `repo/`, `keys/`, `sessions/`).
 - **No bind mounts for builds**: use `docker create` + `docker cp` + `docker start -a`.
   The service then works from inside a container, and with remote Docker hosts
   (native arm64 later).

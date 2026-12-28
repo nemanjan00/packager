@@ -62,6 +62,7 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 			() => page.fill("#token", TOKEN), () => page.click("button[type=submit]"),
 			() => shoot(page, "packages"),
 			() => page.click("text=htop"), () => shoot(page, "package"),
+			() => page.click("role=tab[name=History]"), () => page.click("details summary"), () => shoot(page, "history"),
 			go("/admin/builds"), () => shoot(page, "builds"),
 			() => get("/builds").then((builds) => {
 				const best = builds.find((build) => build.status === "passed" && !build.session) || builds[0];
@@ -77,6 +78,8 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 				return best && page.goto(BASE + "/admin/tuning/" + best.id).then(() => shoot(page, "tuning-session"));
 			}),
 			go("/admin/repos"), () => shoot(page, "repositories"),
+			() => page.click("role=tab[name=debian-13]"), () => page.click("role=tab[name='Used by']"),
+			() => page.locator("[data-dependencies='debian-13']").scrollIntoViewIfNeeded(), () => shoot(page, "dependencies"),
 			go("/admin/overrides"), () => shoot(page, "overrides"),
 			() => page.click("text=Light or dark"),
 			go("/admin/repos"), () => shoot(page, "repositories-light"),

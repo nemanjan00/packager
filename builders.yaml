@@ -53,7 +53,8 @@ deb:
   scan: |
     mkdir -p /tmp/scan/debian && cd /tmp/scan
     printf 'Source: x\n\nPackage: x\nArchitecture: any\n' > debian/control
-    out=$(dpkg-shlibdeps -O "$@")
+    # Libraries from this same package are found with -l and have no package to depend on.
+    out=$(dpkg-shlibdeps -O --ignore-missing-info "-l/stage/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)" -l/stage/usr/lib "$@")
     printf '%s\n' "$out" | sed -n 's/^shlibs:Depends=//p' | sed 's/, /\n/g'
   pack: |
     arch=$(dpkg --print-architecture)
@@ -190,11 +191,13 @@ pacman:
     export CFLAGS CXXFLAGS LDFLAGS LIBDIR=/usr/lib
   scan: |
     for f; do
-      ldd "$f" > /tmp/ldd
+      # Libraries from this same package need no dependency.
+      LD_LIBRARY_PATH=/stage/usr/lib ldd "$f" > /tmp/ldd
       if grep 'not found' /tmp/ldd >&2; then exit 1; fi
       readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r so; do
         p=$(awk -v s="$so" '$1==s && $2=="=>" {print $3}' /tmp/ldd)
         [ -n "$p" ] || p=/usr/lib/$so
+        case $p in /stage/*) continue;; esac
         pkg=$(pacman -Qqo "$(realpath "$p")")
         # Prefer "libfoo.so=6-64" when the package declares it: pacman then refuses an
         # upgrade that would break us, instead of breaking us.

@@ -28,6 +28,13 @@ export const routeTable = (pages, wrap) => {
 	}));
 };
 
+/** Whether a path belongs to a route, given by name. */
+export const isRoute = (name, path) => {
+	const want = routes[name].path.split("/");
+	const have = path.replace(/(.)\/$/, "$1").split("/");
+	return want.length === have.length && want.every((part, at) => part.startsWith(":") ? have[at] !== "" : part === have[at]);
+};
+
 /**
  * Sets the document title from routes.json, as the server does for the first page.
  * @param {string} name route name

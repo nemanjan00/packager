@@ -17,7 +17,7 @@ import { ReposPage } from "@/pages/repos/index.js";
 import { SessionPage } from "@/pages/session/index.js";
 import { SessionsPage } from "@/pages/sessions/index.js";
 import { SetupPage } from "@/pages/setup/index.js";
-import { routeTable, setTitle } from "@/utils/routes/index.js";
+import { isRoute, routeTable, setTitle } from "@/utils/routes/index.js";
 import { applyTheme } from "@/utils/theme/index.js";
 
 const PAGES = {
@@ -48,8 +48,15 @@ const isAdmin = () => /^\/admin(\/|$)/.test(currentRoute.path);
 /** Pages with a parameter are rebuilt when it changes: the router keeps their route mounted. */
 const wrap = (name, page) => (outlet) => {
 	const parameter = () => Object.values(currentRoute.params)[0] || "";
-	const guarded = () => isAdmin() && !access.signedIn;
-	outlet.append(el("div", { class: "contents" }, when(() => guarded() ? "login" : "page:" + parameter(), (key) => {
+	// The address changes before the router removes the old page, which must not react to it.
+	let last = "";
+	const current = () => {
+		if(isRoute(name, currentRoute.path)) {
+			last = isAdmin() && !access.signedIn ? "login" : "page:" + parameter();
+		}
+		return last;
+	};
+	outlet.append(el("div", { class: "contents" }, when(current, (key) => {
 		if(key === "login") {
 			return LoginPage(() => {
 				access.signedIn = true;
