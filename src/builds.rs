@@ -74,6 +74,9 @@ pub struct Build {
     pub overrides: String,
     #[serde(default)]
     pub files: Files,
+    /// Commit of the recipe, unless it is a draft.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 impl Build {
@@ -84,6 +87,7 @@ impl Build {
 
 pub struct Request {
     pub recipe: Recipe,
+    pub commit: Option<String>,
     pub targets: Vec<Target>,
     pub reason: String,
     pub session: Option<String>,
@@ -248,6 +252,7 @@ impl Builds {
             manifest: r.recipe.manifest,
             overrides: r.recipe.overrides,
             files: r.recipe.files,
+            commit: r.commit,
         };
         self.save(&b)?;
         lock(&self.all).insert(id.clone(), b.clone());
@@ -481,6 +486,7 @@ impl Builds {
         for (_, (b, targets)) in broken {
             self.start(Request {
                 recipe: b.recipe(),
+                commit: b.commit,
                 targets,
                 reason: "the published package stopped working".into(),
                 session: None,

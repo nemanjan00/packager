@@ -720,7 +720,8 @@ impl Harness {
         if !missing.is_empty() {
             bail!("this exact draft has not passed a build on: {}", missing.join(", "));
         }
-        self.store.apply(&s.package, &s.base(), &draft)?;
+        let message = commit_message(s, "tested and saved by the agent");
+        self.store.apply(&s.package, &s.base(), &draft, &format!("Tuning agent ({})", s.model), &message)?;
         self.edit(&s.id, |s| {
             s.base_manifest = s.manifest.clone();
             s.base_overrides = s.overrides.clone();
@@ -782,6 +783,7 @@ impl Harness {
     async fn run_build(self: &Arc<Self>, s: &Session, targets: &[String], cancel: &CancellationToken) -> Result<String> {
         let b = self.builds.start(Request {
             recipe: s.draft(),
+            commit: None,
             targets: select(&self.builds.targets, targets, &[])?,
             reason: "tuning draft".into(),
             session: Some(s.id.clone()),
@@ -808,7 +810,8 @@ impl Harness {
             if s.status != Phase::Review {
                 bail!("only a session waiting for review can be applied");
             }
-            self.store.apply(&s.package, &s.base(), &s.draft())?;
+            let message = commit_message(s, "draft applied by a person");
+            self.store.apply(&s.package, &s.base(), &s.draft(), &format!("Tuning agent ({})", s.model), &message)?;
             s.status = Phase::Applied;
             Ok(())
         })?
@@ -836,6 +839,11 @@ fn close_open_calls(messages: &mut Vec<Value>) {
         .filter(|id| !answered.contains(id))
         .collect();
     messages.extend(open.into_iter().map(|id| json!({"role": "tool", "tool_call_id": id, "content": "error: interrupted"})));
+}
+
+fn commit_message(s: &Session, how: &str) -> String {
+    let what = if s.kind == "import" { "import" } else { "tune" };
+    format!("{}: {what}, {how}\n\n{}\n\nSession: {}", s.package, s.goal, s.id)
 }
 
 fn describe(b: &Build) -> String {

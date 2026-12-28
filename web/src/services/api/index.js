@@ -37,6 +37,8 @@ const api = {
 	getPackage: (name) => get(path("packages", name)),
 	savePackage: (name, base, text) => client.put(path("packages", name), { base, text }),
 
+	getHistory: (name) => client.get(path("packages", name, "history")),
+	getCommit: (id) => client.get(path("commits", id)),
 	/** @param {string} content base64 */
 	saveFile: (name, file, content) => client.put(path("packages", name, "files", file), { content }),
 	deleteFile: (name, file) => client.delete(path("packages", name, "files", file)),

@@ -5,6 +5,7 @@ mod builds;
 mod compare;
 mod docker;
 mod fetch;
+mod git;
 mod job;
 mod manifest;
 mod pages;
@@ -78,6 +79,9 @@ struct ServeArgs {
     /// Hours between checks of the published packages, 0 for never
     #[arg(long, default_value_t = 24, env = "PACKAGER_CHECK_HOURS")]
     check_hours: u64,
+    /// Let anyone clone the recipes from /recipes.git; pushing always needs the token
+    #[arg(long, env = "PACKAGER_PUBLIC_RECIPES")]
+    public_recipes: bool,
     /// Maintainer that imported packages get
     #[arg(long, default_value = "Packager Prototype <packager@localhost>", env = "PACKAGER_MAINTAINER")]
     maintainer: String,
@@ -206,14 +210,24 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
             std::fs::read_to_string(&token_file)?.trim().to_string()
         }
     };
-    let store = Arc::new(store::Store::open(&data)?);
+    let store = Arc::new(store::Store::open(&data.join("recipes"))?);
     let cache = data.join("cache");
     let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
     let builds = builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), parallel)?;
     let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
     let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm, a.maintainer)?;
-    let app =
-        Arc::new(server::App { store, builds, repo, signer, harness, targets, token, url: a.url, recheck: Default::default() });
+    let app = Arc::new(server::App {
+        store,
+        builds,
+        repo,
+        signer,
+        harness,
+        targets,
+        token,
+        url: a.url,
+        public_recipes: a.public_recipes,
+        recheck: Default::default(),
+    });
     tokio::spawn(maintain(app.clone(), a.check_hours));
     let listener = tokio::net::TcpListener::bind(&a.listen).await.with_context(|| a.listen.clone())?;
     println!("packager on http://{}, signing key {}", a.listen, app.signer.fingerprint);

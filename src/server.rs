@@ -8,21 +8,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::agent::{Harness, risks};
 use crate::builds::{Build, Builds, Request as BuildRequest};
+use crate::git::HttpRequest;
 use crate::manifest::{Files, MAX_FILES, Manifest};
 use crate::pages;
 use crate::repo::{Published, Repo};
@@ -41,6 +43,8 @@ pub struct App {
     pub token: String,
     /// Public address; taken from the request when empty.
     pub url: String,
+    /// Whether anyone may clone the recipes.
+    pub public_recipes: bool,
     pub recheck: Notify,
 }
 
@@ -72,18 +76,25 @@ fn ok() -> Api {
 
 const COOKIE: &str = "packager_session";
 
+/// Comparing hashes hides how much of a guess was right.
+fn same(a: &str, b: &str) -> bool {
+    sha256(a.as_bytes()) == sha256(b.as_bytes())
+}
+
 impl App {
     /// A hash, so a leaked cookie does not reveal the token itself.
     fn cookie(&self) -> String {
         sha256(format!("cookie:{}", self.token).as_bytes())
     }
 
+    fn is_token(&self, t: &str) -> bool {
+        same(t.trim(), &self.token)
+    }
+
     pub fn authorized(&self, h: &HeaderMap) -> bool {
-        // Comparing hashes hides how much of a guess was right.
-        let same = |a: &str, b: &str| sha256(a.as_bytes()) == sha256(b.as_bytes());
         let text = |n| h.get(n).and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or_default();
         if let Some(t) = text(header::AUTHORIZATION).strip_prefix("Bearer ") {
-            return same(t, &self.token);
+            return self.is_token(t);
         }
         let cookie = self.cookie();
         text(header::COOKIE).split(';').filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).any(|c| same(c, &cookie))
@@ -108,6 +119,8 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/packages", get(packages))
         .route("/packages/{name}", get(package).put(save_package))
         .route("/packages/{name}/files/{file}", axum::routing::put(save_file).delete(delete_file))
+        .route("/packages/{name}/history", get(history))
+        .route("/commits/{id}", get(commit))
         .route("/overrides", get(overrides).put(save_overrides))
         .route("/builds", get(builds).post(start_build))
         .route("/builds/{id}", get(build))
@@ -137,6 +150,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .nest("/api", api(app.clone()))
         .route("/key.asc", get(key))
+        .route("/recipes.git/{*path}", get(recipes_git).post(recipes_git).layer(axum::extract::DefaultBodyLimit::max(64 << 20)))
         .route("/repo/{*path}", get(repo_file))
         .route("/robots.txt", get(pages::robots))
         .route("/sitemap.xml", get(pages::sitemap))
@@ -176,7 +190,7 @@ struct Login {
 }
 
 async fn login(State(app): S, h: HeaderMap, Json(q): Json<Login>) -> Result<Response, ApiError> {
-    if sha256(q.token.trim().as_bytes()) != sha256(app.token.as_bytes()) {
+    if !app.is_token(&q.token) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong token".into()));
     }
@@ -191,7 +205,7 @@ async fn logout() -> Response {
 }
 
 async fn me(State(app): S) -> Json<Value> {
-    Json(json!({"model": app.harness.llm.model, "llm": app.harness.llm.enabled()}))
+    Json(json!({"model": app.harness.llm.model, "llm": app.harness.llm.enabled(), "public_recipes": app.public_recipes}))
 }
 
 async fn targets(State(app): S) -> Json<Value> {
@@ -277,6 +291,61 @@ async fn delete_file(State(app): S, Path((name, file)): Path<(String, String)>) 
     ok()
 }
 
+async fn history(State(app): S, Path(name): Path<String>) -> Api {
+    Ok(Json(json!(app.store.history(&name)?)))
+}
+
+async fn commit(State(app): S, Path(id): Path<String>) -> Api {
+    Ok(Json(json!({"diff": app.store.show_commit(&id)?})))
+}
+
+/// Clone and fetch for anyone who may read the recipes, push with the admin token.
+async fn recipes_git(State(app): S, Path(path): Path<String>, uri: Uri, method: Method, h: HeaderMap, body: Bytes) -> Response {
+    let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let query = uri.query().unwrap_or_default().to_string();
+    if !["info/refs", "git-upload-pack", "git-receive-pack"].contains(&path.as_str())
+        || path == "info/refs" && !query.starts_with("service=")
+    {
+        return not_found("file").into_response();
+    }
+    let admin = app.authorized(&h) || {
+        // git asks for a name and a password; the password is the token.
+        let decoded = text("authorization").strip_prefix("Basic ").and_then(|b| STANDARD.decode(b).ok());
+        let pair = decoded.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+        pair.split_once(':').is_some_and(|(_, password)| app.is_token(password))
+    };
+    let push = path == "git-receive-pack" || query == "service=git-receive-pack";
+    if !admin && (push || !app.public_recipes) {
+        let challenge = [(header::WWW_AUTHENTICATE, r#"Basic realm="packager, use the admin token as password""#)];
+        return (StatusCode::UNAUTHORIZED, challenge, "authentication needed\n").into_response();
+    }
+    let request = HttpRequest {
+        method: method.to_string(),
+        path,
+        query,
+        content_type: text("content-type"),
+        content_encoding: text("content-encoding"),
+        protocol: text("git-protocol"),
+        // The cookie alone must not allow a push: another site could trigger that.
+        may_push: admin && h.contains_key(header::AUTHORIZATION),
+        body: body.to_vec(),
+    };
+    let store = app.store.clone();
+    match tokio::task::spawn_blocking(move || store.git_http(request)).await {
+        Ok(Ok(r)) => {
+            let mut resp = (StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), r.body).into_response();
+            for (k, v) in r.headers {
+                if let (Ok(k), Ok(v)) = (HeaderName::try_from(k), HeaderValue::try_from(v)) {
+                    resp.headers_mut().insert(k, v);
+                }
+            }
+            resp
+        }
+        Ok(Err(e)) => ApiError::from(e).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn overrides(State(app): S) -> Api {
     Ok(Json(json!({"text": app.store.overrides()?})))
 }
@@ -306,8 +375,10 @@ async fn start_build(State(app): S, Json(q): Json<StartBuild>) -> Api<Build> {
     if q.targets.is_empty() {
         return Err(anyhow!("select at least one target").into());
     }
+    let (recipe, commit) = app.store.recipe_at(&q.package)?;
     Ok(Json(app.builds.start(BuildRequest {
-        recipe: app.store.recipe(&q.package)?,
+        recipe,
+        commit: Some(commit),
         targets: select(&app.targets, &q.targets, &[])?,
         reason: "started by hand".into(),
         session: None,
@@ -335,11 +406,17 @@ async fn rerun(State(app): S, Path(id): Path<String>, Json(q): Json<Rerun>) -> A
         return Err(anyhow!("the build is still running").into());
     }
     let old = b.recipe();
-    let recipe = if b.session.is_some() { old.clone() } else { app.store.recipe(&b.package)? };
+    let (recipe, commit) = if b.session.is_some() {
+        (old.clone(), None)
+    } else {
+        let (r, c) = app.store.recipe_at(&b.package)?;
+        (r, Some(c))
+    };
     let names: Vec<String> = b.targets.iter().map(|t| t.id.clone()).collect();
     let keep = (q.failed && b.published_at.is_none() && recipe == old).then(|| b.clone());
     Ok(Json(app.builds.start(BuildRequest {
         recipe,
+        commit,
         targets: select(&app.targets, &names, &[])?,
         reason: format!("rerun of {}", b.id),
         session: b.session,
@@ -383,7 +460,7 @@ async fn log(
             while let Ok(chunk) = read_at(&file, offset, 256 << 10) && !chunk.is_empty() {
                 offset += chunk.len() as u64;
                 // Base64, because a chunk can end inside a UTF-8 character.
-                let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
+                let data = STANDARD.encode(&chunk);
                 yield Ok::<_, Infallible>(Event::default().id(offset.to_string()).data(data));
             }
             if finished {
