@@ -29,7 +29,7 @@ const PackageRow = (item) => Row({
 		when(() => item.newer, (newer) => el("span", { class: "flex items-center gap-1 text-link", title: "A new version is out" }, Icons.ArrowUpRight({ class: "size-3.5" }), newer)),
 		el("span", { class: "hidden w-20 text-right md:inline" }, () => releases(item) ? releases(item) + " published" : ""),
 		TargetDots(() => item.last_build ? item.last_build.targets : []),
-		el("span", { class: "w-14 truncate text-right font-mono" }, () => item.version),
+		el("span", { class: "w-14 truncate text-right font-mono lg:w-44" }, () => item.version),
 		Time(() => item.last_build ? ago(item.last_build.created) : "")
 	]
 });

@@ -175,6 +175,10 @@ pub fn bump(text: &str, m: &Manifest, version: &str, url: &str, sha256: &str) ->
         if key == "release" {
             return "release: 1".to_string();
         }
+        if key == "version" {
+            // Quoted, or YAML would read 3.10 as the number 3.1.
+            return format!("version: \"{version}\"");
+        }
         // Licenses have versions of their own.
         if ["license", "homepage", "name", "maintainer"].contains(&key) || l.trim_start().starts_with('#') {
             return l.to_string();
@@ -226,6 +230,8 @@ mod tests {
         assert!(out.contains("grep -F 3.6.0") && out.contains("license: X-3.5.3") && out.contains("release: 1\n"));
         assert_eq!(out.matches("3.5.3").count(), 1, "only the license");
         assert_eq!(out.matches("# Linked libraries").count(), 1);
+        let number = bump(&text, &m, "3.10", &m.source.url.replace("3.5.3", "3.10"), &sha).unwrap();
+        assert_eq!(Manifest::parse(&number).unwrap().version, "3.10");
         assert!(bump(&text, &m, "3.6.0", "https://example.com/other.tar.gz", &sha).is_err());
     }
 }

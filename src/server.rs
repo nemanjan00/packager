@@ -26,6 +26,7 @@ use crate::agent::{Harness, risks};
 use crate::builds::{Build, Builds, Request as BuildRequest};
 use crate::git::HttpRequest;
 use crate::manifest::{Files, MAX_FILES, Manifest};
+use crate::mcp;
 use crate::pages;
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
@@ -172,6 +173,8 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .nest("/api", api(app.clone()))
+        // GET would open a stream for messages from the server, of which there are none.
+        .route("/mcp", post(mcp::handle).layer(axum::extract::DefaultBodyLimit::max(MAX_FILES / 2 * 3)))
         .route("/key.asc", get(key))
         .route("/recipes.git/{*path}", get(recipes_git).post(recipes_git).layer(axum::extract::DefaultBodyLimit::max(64 << 20)))
         .route("/repo/{*path}", get(repo_file))

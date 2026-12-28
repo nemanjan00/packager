@@ -205,6 +205,19 @@ publishes by itself whenever the branch has moved, without the agent.
 `PACKAGER_AUTO_UPDATE=true` starts updates without the click. The agent then works unattended,
 which not every LLM plan allows; Kimi's coding plan does not.
 
+## MCP
+
+The service is also an MCP server, at `/mcp`, with the admin token as a bearer token. An agent
+you already use can then do what the built-in one does, with the same tools and the same
+rule that only a draft proven on every native target can be saved. No LLM key is needed for that.
+
+    claude mcp add --transport http packager http://127.0.0.1:8080/mcp \
+      --header "Authorization: Bearer $(cat data/token)"
+
+Then ask it to "package ripgrep for all distros". Its work shows up under Tuning like any other
+session. Unlike the built-in agent, an MCP client can also publish; those tools are marked as
+destructive, so that clients can ask you first.
+
 ## Keeping packages working
 
 Published packages are reinstalled and retested daily against the current distros. If one

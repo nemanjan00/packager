@@ -251,8 +251,8 @@ Rules:
 - When finished, call finish with a short, honest summary of what you changed and what you did not verify."#;
 
 /// Name, description, required arguments, optional arguments. All are strings unless the
-/// name ends in [] (list of strings) or # (integer).
-const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
+/// name ends in [] (list of strings), # (integer) or ? (boolean).
+pub const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("read_draft", "Read the draft manifest and the overrides.", &[], &[]),
     ("write_manifest", "Replace the whole draft manifest.", &["content"], &[]),
     (
@@ -334,20 +334,28 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ),
 ];
 
-fn tool_definitions() -> Value {
-    let property = |p: &str| match (p.strip_suffix("[]"), p.strip_suffix('#')) {
-        (Some(n), _) => (n.to_string(), json!({"type": "array", "items": {"type": "string"}})),
-        (_, Some(n)) => (n.to_string(), json!({"type": "integer"})),
-        _ => (p.to_string(), json!({"type": "string"})),
+/// The JSON schema of a tool's arguments, whose names are written as in TOOLS.
+pub fn schema(required: &[&str], optional: &[&str]) -> Value {
+    let property = |p: &str| match p.chars().last() {
+        Some(']') => json!({"type": "array", "items": {"type": "string"}}),
+        Some('#') => json!({"type": "integer"}),
+        Some('?') => json!({"type": "boolean"}),
+        _ => json!({"type": "string"}),
     };
-    TOOLS
-        .iter()
-        .map(|(name, description, required, optional)| {
-            let props: serde_json::Map<String, Value> = required.iter().chain(*optional).map(|p| property(p)).collect();
-            json!({"type": "function", "function": {"name": name, "description": description, "parameters":
-                {"type": "object", "properties": props, "required": required, "additionalProperties": false}}})
-        })
-        .collect()
+    let name = |p: &str| p.trim_end_matches(['[', ']', '#', '?']).to_string();
+    let props: serde_json::Map<String, Value> = required.iter().chain(optional).map(|p| (name(p), property(p))).collect();
+    let required: Vec<String> = required.iter().map(|p| name(p)).collect();
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+fn tool_definitions() -> Value {
+    let definition = |(name, description, required, optional): &(&str, &str, &[&str], &[&str])| json!({"type": "function", "function": {"name": name, "description": description, "parameters": schema(required, optional)}});
+    TOOLS.iter().map(definition).collect()
+}
+
+/// Whether a tool works on a draft, or only looks something up.
+pub fn needs_draft(tool: &str) -> bool {
+    !["find_package", "known_packages", "fetch_source", "get_recipe", "list_releases", "read_log"].contains(&tool)
 }
 
 #[derive(Default, Deserialize)]
@@ -705,6 +713,9 @@ impl Harness {
             serde_json::from_str(arguments).context("bad arguments")?
         };
         let s = self.get(id).context("session")?;
+        if !needs_draft(name) {
+            return self.look_up(name, a, Some(&s.package), cancel).await;
+        }
         let saved = || Ok("saved".to_string());
         match name {
             "read_draft" => {
@@ -752,8 +763,6 @@ impl Harness {
                 self.edit(id, |s| s.overrides = next)?;
                 saved()
             }
-            "known_packages" => Ok(self.builds.known.search(&a.name)),
-            "find_package" => self.find_package(&a.capability, cancel).await,
             "list_source" => {
                 let script = r#"find . -type f | sed 's|^\./||' | sort | { grep -E -- "$1" || true; } | head -400"#;
                 self.in_source(&s, script, vec![a.pattern], cancel).await
@@ -767,29 +776,7 @@ impl Harness {
                 let script = r#"cat -n -- "./$1" | sed -n "$2,$3p" | cut -c1-400"#;
                 self.in_source(&s, script, vec![a.path, start.to_string(), (start + 249).to_string()], cancel).await
             }
-            "fetch_source" => {
-                let b = fetch::get(&a.url, fetch::MAX_SOURCE).await?;
-                let sum = sha256(&b);
-                write_file(&fetch::source_path(&self.builds.cache, &sum), &b, 0o644)?;
-                Ok(format!("sha256: {sum}\nsize: {}", b.len()))
-            }
-            "get_recipe" => get_recipe(&a.name).await,
-            "list_releases" => list_releases(&a.name).await,
             "run_build" => self.run_build(&s, &a.targets, cancel).await,
-            "read_log" => {
-                let b = self.builds.get(&a.build).filter(|b| b.package == s.package);
-                let b = b.ok_or_else(|| anyhow!("no build {:?} of this package", a.build))?;
-                if !b.targets.iter().any(|t| t.id == a.target) {
-                    bail!("no target {:?} in that build", a.target);
-                }
-                let raw = std::fs::read(self.builds.log_path(&b.id, &a.target)).context("no log yet")?;
-                let text = String::from_utf8_lossy(&raw);
-                if a.pattern.is_empty() {
-                    Ok(text[text.ceil_char_boundary(text.len().saturating_sub(16_000))..].into())
-                } else {
-                    grep(&text, &a.pattern)
-                }
-            }
             "save" => {
                 self.save_draft(&s)?;
                 saved()
@@ -803,6 +790,111 @@ impl Harness {
             }
             _ => bail!("unknown tool {name:?}"),
         }
+    }
+
+    /// The tools that need no draft. package limits whose logs can be read.
+    async fn look_up(&self, name: &str, a: Args, package: Option<&str>, cancel: &CancellationToken) -> Result<String> {
+        match name {
+            "known_packages" => Ok(self.builds.known.search(&a.name)),
+            "find_package" => self.find_package(&a.capability, cancel).await,
+            "fetch_source" => {
+                let b = fetch::get(&a.url, fetch::MAX_SOURCE).await?;
+                let sum = sha256(&b);
+                write_file(&fetch::source_path(&self.builds.cache, &sum), &b, 0o644)?;
+                Ok(format!("sha256: {sum}\nsize: {}", b.len()))
+            }
+            "get_recipe" => get_recipe(&a.name).await,
+            "list_releases" => list_releases(&a.name).await,
+            "read_log" => {
+                let b = self.builds.get(&a.build).filter(|b| package.is_none_or(|p| b.package == p));
+                let b = b.ok_or_else(|| anyhow!("no such build: {:?}", a.build))?;
+                if !b.targets.iter().any(|t| t.id == a.target) {
+                    bail!("no target {:?} in that build", a.target);
+                }
+                let raw = std::fs::read(self.builds.log_path(&b.id, &a.target)).context("no log yet")?;
+                let text = String::from_utf8_lossy(&raw);
+                if a.pattern.is_empty() {
+                    Ok(text[text.ceil_char_boundary(text.len().saturating_sub(16_000))..].into())
+                } else {
+                    grep(&text, &a.pattern)
+                }
+            }
+            _ => bail!("unknown tool {name:?}"),
+        }
+    }
+
+    /// Starts a draft for an MCP client, which takes the place of our own agent.
+    pub fn open_draft(&self, package: &str, goal: &str) -> Result<String> {
+        if goal.trim().is_empty() {
+            bail!("say what the goal is");
+        }
+        let (kind, recipe) = if self.store.manifest(package)?.is_some() {
+            ("tune", self.store.recipe(package)?)
+        } else {
+            ("import", Recipe { overrides: self.store.overrides()?, ..Default::default() })
+        };
+        let id = self.create(package, kind, goal.trim(), recipe.clone(), recipe.clone(), false)?;
+        self.edit(&id, |s| {
+            s.model = "MCP client".into();
+            s.event("user", "", goal.trim());
+        })?;
+        let state = if kind == "import" {
+            format!("This package is new. Start with write_manifest. Maintainer: {}", self.maintainer)
+        } else {
+            format!("# package.yaml\n{}", recipe.manifest)
+        };
+        Ok(format!("draft: {id}\n\n{PROMPT}\n\nTargets: {}\n\n{state}", ids(&self.builds.targets)))
+    }
+
+    /// Runs one tool for an MCP client. People can follow along in the session.
+    pub async fn call_tool(self: &Arc<Self>, draft: &str, name: &str, args: &Value) -> Result<String> {
+        let cancel = CancellationToken::new();
+        let arguments = if args.is_null() { String::new() } else { args.to_string() };
+        if !needs_draft(name) {
+            let a =
+                if arguments.is_empty() { Args::default() } else { serde_json::from_str(&arguments).context("bad arguments")? };
+            return self.look_up(name, a, None, &cancel).await.map(|t| clip(&t, MAX_TOOL_OUTPUT));
+        }
+        let s = self.get(draft).ok_or_else(|| anyhow!("no draft {draft:?}; open_draft makes one"))?;
+        match s.status {
+            Phase::Running => bail!("the service's own agent is working on this draft; stop it first"),
+            Phase::Discarded => bail!("this draft was discarded; open a new one"),
+            _ => {}
+        }
+        let mut shown = args.clone();
+        if let Some(o) = shown.as_object_mut() {
+            o.remove("draft");
+        }
+        self.edit(draft, |s| s.event("call", name, shown.to_string()))?;
+        let result = if name == "run_build" {
+            let a: Args = serde_json::from_str(&arguments).context("bad arguments")?;
+            match self.start_draft_build(&s, &a.targets) {
+                Ok(b) => self.build_report(&b).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            self.call(draft, name, &arguments, &cancel).await
+        };
+        let result = result.map(|t| clip(&t, MAX_TOOL_OUTPUT));
+        self.edit(draft, |s| {
+            match &result {
+                Ok(t) => s.event("result", name, t.as_str()),
+                Err(e) => s.event("error", name, format!("error: {e:#}")),
+            }
+            s.status = if s.saved && s.draft() == s.base() { Phase::Applied } else { Phase::Review };
+        })?;
+        result
+    }
+
+    /// Waits for a build, but not longer than MCP clients usually do.
+    pub async fn build_report(&self, id: &str) -> Result<String> {
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(50), self.builds.wait(id)).await;
+        let b = match wait {
+            Ok(b) => b?,
+            Err(_) => self.builds.get(id).ok_or_else(|| anyhow!("no build {id}"))?,
+        };
+        let more = if b.status.done() { "" } else { "\nNot done yet: call get_build to go on waiting." };
+        Ok(format!("build {id}\n{}{more}", describe(&b)))
     }
 
     fn set_manifest(&self, s: &Session, text: String) -> Result<()> {
@@ -917,7 +1009,7 @@ impl Harness {
         Ok(if out.trim().is_empty() { "(no output)".into() } else { out })
     }
 
-    async fn run_build(self: &Arc<Self>, s: &Session, targets: &[String], cancel: &CancellationToken) -> Result<String> {
+    fn start_draft_build(&self, s: &Session, targets: &[String]) -> Result<String> {
         let b = self.builds.start(Request {
             recipe: s.draft(),
             commit: None,
@@ -929,10 +1021,15 @@ impl Harness {
             keep: None,
         })?;
         self.edit(&s.id, |s| s.builds.push(b.id.clone()))?;
+        Ok(b.id)
+    }
+
+    async fn run_build(&self, s: &Session, targets: &[String], cancel: &CancellationToken) -> Result<String> {
+        let id = self.start_draft_build(s, targets)?;
         tokio::select! {
-            r = self.builds.wait(&b.id) => Ok(format!("build {}\n{}", b.id, describe(&r?))),
+            r = self.builds.wait(&id) => Ok(format!("build {id}\n{}", describe(&r?))),
             _ = cancel.cancelled() => {
-                self.builds.cancel(&b.id);
+                self.builds.cancel(&id);
                 bail!("stopped")
             }
         }

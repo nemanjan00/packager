@@ -10,6 +10,7 @@ mod git;
 mod job;
 mod known;
 mod manifest;
+mod mcp;
 mod pages;
 mod repo;
 mod server;
