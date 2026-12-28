@@ -1,63 +1,51 @@
-import { el, list, navigate, when } from "@nemanjan00/qrp";
-import { relTime } from "@nemanjan00/qrp/format";
-import {
-	Button, Card, CardContent, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, promptDialog
-} from "@nemanjan00/qrp-shadcdn";
+import { derive, el, list, state, when } from "@nemanjan00/qrp";
+import { Button, Input } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
+import { Icons } from "@/components/icons/index.js";
+import { Row, Time } from "@/components/list/index.js";
 import { Loaded, Nothing, Page, live } from "@/components/page/index.js";
-import { StatusBadge } from "@/components/status-badge/index.js";
+import { Segments } from "@/components/segments/index.js";
+import { StatusIcon, buildState } from "@/components/status-icon/index.js";
+import { TargetDots } from "@/components/target-dots/index.js";
+import { ago } from "@/utils/ago/index.js";
+import { askImport } from "@/utils/import-package/index.js";
 
-const askImport = () => {
-	promptDialog({
-		title: "Import a package",
-		description: "The agent reads the Arch Linux recipe and the source, then drafts a manifest and test builds it. This can take a while.",
-		fields: {
-			name: { label: "Package name", placeholder: "jq", required: true },
-			notes: { label: "Notes for the agent", placeholder: "Optional" }
-		},
-		submitText: "Import",
-		onSubmit: (values) => api.startSession({ kind: "import", package: values.name.trim(), goal: values.notes || "" })
-			.catch((error) => Promise.reject(new Error(error.data ? error.data.error : "The server cannot be reached")))
-	}).then((session) => {
-		if(session) {
-			navigate("/admin/tuning/" + session.id);
-		}
-	});
+const SHOWS = {
+	all: () => true,
+	published: (item) => item.published.length > 0,
+	failing: (item) => Boolean(item.error) || ["failed", "inconsistent"].includes(buildState(item.last_build)) || item.published.some((entry) => entry.check_error)
 };
 
-const lastBuild = (item) => {
-	return when(() => item.last_build && item.last_build.id, () => el("a", { class: "flex items-center gap-2", href: () => "/admin/builds/" + item.last_build.id },
-		StatusBadge(() => item.last_build.status),
-		el("span", { class: "text-muted-foreground" }, () => relTime(item.last_build.created))),
-	() => el("span", { class: "text-muted-foreground" }, "Never built"));
-};
+const releases = (item) => new Set(item.published.map((entry) => entry.target)).size;
 
-const published = (item) => {
-	const broken = item.published.filter((entry) => entry.check_error).length;
-	if(item.published.length === 0) {
-		return "Not published";
-	}
-	return item.published.length + (item.published.length === 1 ? " target" : " targets") + (broken ? ", " + broken + " broken" : "");
-};
-
-const PackageTable = (data) => {
-	return Card(CardContent(Table(
-		TableHeader(TableRow(TableHead("Package"), TableHead("Version"), TableHead("Last build"), TableHead("Published"))),
-		TableBody(list(() => data.data, (item) => item.name, (item) => TableRow(
-			TableCell(el("a", { class: "font-medium hover:underline", href: "/admin/packages/" + item.name }, item.name),
-				el("div", { class: "text-xs text-muted-foreground" }, () => item.error || item.summary)),
-			TableCell({ class: "tabular-nums" }, () => item.version + "-" + item.release),
-			TableCell(lastBuild(item)),
-			TableCell(() => published(item))))))));
-};
+const PackageRow = (item) => Row({
+	href: "/admin/packages/" + item.name,
+	icon: StatusIcon(() => item.error ? "failed" : buildState(item.last_build)),
+	title: item.name,
+	detail: () => item.error || item.summary,
+	trailing: [
+		el("span", { class: "hidden w-20 text-right md:inline" }, () => releases(item) ? releases(item) + " published" : ""),
+		TargetDots(() => item.last_build ? item.last_build.targets : []),
+		el("span", { class: "w-14 truncate text-right font-mono" }, () => item.version),
+		Time(() => item.last_build ? ago(item.last_build.created) : "")
+	]
+});
 
 export const PackagesPage = () => {
 	const data = live(api.getPackages);
+	const view = state({ show: "all", text: "" });
+	const found = derive(() => (data.data || []).filter((item) => {
+		return SHOWS[view.show](item) && (item.name + " " + item.summary).toLowerCase().includes(view.text.trim().toLowerCase());
+	}));
 	return Page({
-		title: "Packages",
-		description: "One manifest each, built for every distro",
-		actions: [Button({ size: "sm", onclick: askImport }, "Import package")]
-	}, Loaded(data, () => when(() => data.data.length > 0, () => PackageTable(data), () => Nothing({
-		title: "No packages yet", description: "Import one to get started.", action: Button({ onclick: askImport }, "Import package")
-	}))));
+		icon: Icons.Package,
+		crumbs: [{ label: "Packages" }],
+		actions: [Button({ size: "sm", variant: "outline", onclick: askImport }, Icons.Plus(), "Import")],
+		filters: el("div", { class: "flex w-full flex-wrap items-center gap-2" },
+			Segments([view, "show"], [{ value: "all", label: "All" }, { value: "published", label: "Published" }, { value: "failing", label: "Failing" }]),
+			Input({ type: "search", placeholder: "Filter by name", "aria-label": "Filter", class: "w-56", bind: [view, "text"] }),
+			el("span", { class: "ml-auto text-xs text-fg-quaternary" }, () => data.data ? found.value.length + " of " + data.data.length : ""))
+	}, Loaded(data, () => when(() => found.value.length > 0,
+		() => el("div", { class: "py-1" }, list(() => found.value, (item) => item.name, PackageRow)),
+		() => Nothing("No packages here", Button({ size: "sm", onclick: askImport }, "Import a package")))));
 };

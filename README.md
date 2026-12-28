@@ -1,7 +1,8 @@
 # packager
 
 One YAML manifest in, native packages and signed repositories out: Debian, Ubuntu, Fedora
-and Arch, across distro releases and CPU architectures (amd64 and arm64).
+and Arch, across distro releases and CPU architectures (amd64, arm64, and on Debian and Ubuntu
+32-bit ARM and x86).
 
 - **Builds** run in Docker, one container per target, with no network during the build.
 - **Web UI** with live logs, reruns, publishing and an editor for the manifests.
@@ -41,7 +42,7 @@ Without Docker Compose:
 ## Manifest
 
 See `packages/htop/package.yaml`. Build dependencies are capabilities, not package names:
-`pkgconfig(x)`, `cmd(x)`, `header(x.h)`. For every target the build
+`pkgconfig(x)`, `cmd(x)`, `header(x.h)`, `python(x)`, `perl(X::Y)`. For every target the build
 
 1. looks up which package provides each capability; missing or ambiguous is an error
 2. installs them and checks that each capability really is there
@@ -49,6 +50,8 @@ See `packages/htop/package.yaml`. Build dependencies are capabilities, not packa
 4. finds runtime dependencies in the ELF files
 5. packs with the distro's own tools
 6. installs the package in a clean image and runs the manifest's tests
+
+Interpreters, Python requirements and Perl modules of installed scripts become dependencies too.
 
 Then linked libraries and file lists are compared between targets. A difference fails the
 build, because it usually means a feature silently went missing somewhere.
@@ -61,6 +64,40 @@ icons. The files live in `files/` next to the manifest, and `only:` limits one t
       - {file: old-gcc.patch, only: [debian-12]}
     files:
       - {from: app.desktop, to: /usr/share/applications/app.desktop}
+
+`packages:` splits files into packages of their own, with each distro's usual names. What they
+need from each other is worked out from the files:
+
+    packages:
+      - name: demo-libs
+        names: {debian: libdemo1}
+        summary: Demo library
+        files: ["$LIBDIR/libdemo.so.*"]
+      - name: demo-devel
+        names: {debian: libdemo-dev}
+        summary: Demo library, development files
+        files: [/usr/include/*, "$LIBDIR/libdemo.so", "$LIBDIR/pkgconfig/*"]
+        only: [debian, fedora]          # Arch keeps these in the main package
+
+Daemons describe what they need, and every distro does it its own way:
+
+    users:
+      - {name: _demo, home: /var/lib/demo}
+    directories:
+      - {path: /var/lib/demo, owner: _demo, mode: 750}
+    services:
+      - {unit: demo.service}            # enable: distro (default), always or never
+    permissions:
+      - {path: /usr/bin/demo-helper, mode: 4755}   # unlisted setuid files fail the build
+    scripts:                            # a last resort; runs as root on users' machines
+      post_install: demo --init
+
+By default Debian and Ubuntu enable and start services, Fedora follows its presets, and Arch
+leaves that to the user. `scripts:` has five moments that mean the same everywhere:
+`pre_install`, `post_install`, `post_upgrade`, `pre_remove` and `post_remove`.
+
+A recipe can build on packages from your own repository. The distro's packages come first, and
+yours fill in what it does not have. When one is published, the packages using it are retested.
 
 `runtime:` lists what scanning cannot see, such as libraries opened with `dlopen`.
 `overrides.yaml` maps a capability to a package where lookup is ambiguous or wrong.
@@ -134,7 +171,12 @@ way round: which packages use a library, and so have to be rebuilt when it chang
     (cd web && yarn lint && yarn test && yarn watch)       # UI on :5173, API from :8080
     test/repos.sh http://127.0.0.1:8080 htop               # installs with apt, dnf and pacman,
                                                            # and checks tampering is refused
+    TOKEN=... test/system.sh http://127.0.0.1:8080 debian-13-amd64 fedora-45-amd64 arch-amd64
+                                                           # split packages, users, services, scripts
+    TOKEN=... test/lifecycle.sh http://127.0.0.1:8080      # install, upgrade, remove under systemd
     (cd web && PACKAGER_TOKEN=... yarn screenshots http://127.0.0.1:8080)
+
+The two system tests publish demo packages, so run them on a service made for testing.
 
 The UI uses [qrp](https://github.com/nemanjan00/qrp) and
 [qrp-shadcdn](https://github.com/nemanjan00/qrp-shadcdn).
@@ -150,7 +192,11 @@ package release and published when it passes.
 All state is in the data directory (`/data` in the container). **Back up `keys/private.asc`**:
 without it every user has to trust a new key.
 
-## Not supported yet
+## Limits
 
-Split packages, install scripts, users, enabling systemd units, setuid files, runtime
-dependencies of scripts, and 32-bit targets.
+- Packages are only made for the distros in `builders.yaml`. The official Arch image is amd64
+  only; Fedora has no 32-bit images.
+- 32-bit ARM and arm64 run under emulation on an amd64 machine, which is slow.
+- Dependencies of scripts are found for `#!` lines, Python metadata and Perl's `use`. Modules of
+  other languages, and commands a shell script calls, have to be listed under `runtime:`.
+- A package that needs another one from here can only be built once that one is published.

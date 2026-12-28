@@ -1,8 +1,6 @@
 import { el, list } from "@nemanjan00/qrp";
 import { resource } from "@nemanjan00/qrp/resource";
-import {
-	Card, CardContent, CardDescription, CardHeader, CardTitle, Tabs, TabsContent, TabsList, TabsTrigger
-} from "@nemanjan00/qrp-shadcdn";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@nemanjan00/qrp-shadcdn";
 import {
 	Tree, TreeItem, TreeItemLabel, createTree, hotkeysCoreFeature, syncDataLoaderFeature
 } from "@nemanjan00/qrp-shadcdn/reui/tree";
@@ -30,7 +28,7 @@ const NodeTree = (nodes, expandedItems) => {
 		const node = item.getItemData();
 		return TreeItem({ item }, TreeItemLabel({},
 			el("span", { class: "font-medium" }, node.name),
-			node.detail ? el("span", { class: "ml-2 text-xs text-muted-foreground" }, node.detail) : null));
+			node.detail ? el("span", { class: "ml-2 text-xs text-fg-quaternary" }, node.detail) : null));
 	};
 	return Tree({ tree, indent: INDENT }, list(() => tree.getItems(), (item) => item.getId(), Row));
 };
@@ -38,15 +36,14 @@ const NodeTree = (nodes, expandedItems) => {
 /** What the packages of a repository need, and what needs each dependency. */
 export const DependencyTree = (release) => {
 	const data = resource(() => api.getDependencies(release));
-	return Card({ class: "xl:col-span-2", "data-dependencies": release },
-		CardHeader(CardTitle("Dependencies"), CardDescription("Direct dependencies, as recorded by the published builds")),
-		CardContent(Loaded(data, () => {
-			const needs = needsTree(data.data.packages);
-			const usedBy = usedByTree(data.data.packages);
-			const first = data.data.packages.slice(0, 1).map((item) => item.name);
-			return Tabs({ defaultValue: "needs" },
-				TabsList(TabsTrigger({ value: "needs" }, "Needs"), TabsTrigger({ value: "used-by" }, "Used by")),
-				TabsContent({ value: "needs" }, NodeTree(needs, first.concat(first.map((name) => name + "/runtime")))),
-				TabsContent({ value: "used-by" }, NodeTree(usedBy, usedBy[ROOT].children.slice(0, 3))));
-		})));
+	return el("div", { "data-dependencies": release }, Loaded(data, () => {
+		const needs = needsTree(data.data.packages);
+		const usedBy = usedByTree(data.data.packages);
+		const first = data.data.packages.slice(0, 1).map((item) => item.name);
+		return Tabs({ defaultValue: "needs" },
+			TabsList({ variant: "line", class: "w-full justify-start border-b" },
+				TabsTrigger({ value: "needs", class: "flex-none" }, "Needs"), TabsTrigger({ value: "used-by", class: "flex-none" }, "Used by")),
+			TabsContent({ value: "needs" }, NodeTree(needs, first.concat(first.map((name) => name + "/runtime")))),
+			TabsContent({ value: "used-by" }, NodeTree(usedBy, usedBy[ROOT].children.slice(0, 3))));
+	}));
 };

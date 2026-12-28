@@ -17,10 +17,11 @@ signature checks on (`test/repos.sh`); jq was imported by the agent from its nam
 jq also passed on Debian 13 and Fedora 45 arm64 (QEMU) and is published for both. The arm64
 packages were tested in clean images at build time, not installed from the served repository.
 
+The limits the README once listed are gone: services, users, directories, install scripts,
+setuid files, split packages, script dependencies, 32-bit targets and building on our own
+packages. `test/recipes/` holds two demo recipes that use all of it.
+
 ## Ideas, not started
-- Packages that depend on other packages from our own repository: build containers do not have
-  our repository enabled, so this does not work yet.
-- systemd units, users and install scripts; split packages.
 - Import 20 varied packages and count how many need a person: the number that decides whether
   this is a product.
 - Native arm64 builder through a second Docker host.
@@ -63,9 +64,8 @@ packages were tested in clean images at build time, not installed from the serve
 
 ## Web UI
 - qrp + qrp-shadcdn (NOT React). Vite + Tailwind v4 in `web/`, built files embedded in the binary.
-- Load `/implement-js` first: tabs, double quotes, Promise chains instead of async/await,
-  no `const { x } = require()`. Browser code has to use ES modules.
+- Styled after Linear, following ~/meat-proxy/docs/stylebook.md: navy palette, Inter and
+  JetBrains Mono, 13px text, 36px rows, 44px header with breadcrumbs, status circles, a
+  properties panel on the right, Ctrl+K. Tokens are in `web/src/style.css`. No cards for lists.
+- Load `/implement-js` first: tabs, double quotes, Promise chains instead of async/await.
 - Also read qrp's docs/SHARP-EDGES.md and docs/RECIPES.md in /home/nemanjan00/qrp/qrp.
-- Pages: packages, package detail (YAML editor, builds, published), build detail
-  (target matrix, live log, rerun failed, publish), tuning session (transcript, diff,
-  apply), repos (setup instructions, key), login.

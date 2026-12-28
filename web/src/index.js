@@ -70,9 +70,7 @@ const wrap = (name, page) => (outlet) => {
 };
 
 const NotFound = (outlet) => {
-	outlet.append(el("div", { class: "contents" }, Nothing({
-		title: "Page not found", description: "This address does not exist.", action: Button({ as: "a", href: "/" }, "Packages")
-	})));
+	outlet.append(el("div", { class: "contents" }, Nothing("This page does not exist", Button({ size: "sm", as: "a", href: "/" }, "All packages"))));
 };
 
 const App = () => {

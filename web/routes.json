@@ -12,7 +12,7 @@
 		"public": true,
 		"title": "Install {package.name} {package.version} on {package.distros}",
 		"description": "{package.summary}. Packages of {package.name} {package.version} for {package.platforms}.",
-		"data": { "package": "/public/packages/:name" },
+		"data": { "package": "/public/packages/:name", "setup": "/public/setup" },
 		"links": { "each": "package.releases", "href": "/setup", "text": "{label}: {install}" }
 	},
 	"setup": {

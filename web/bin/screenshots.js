@@ -6,7 +6,7 @@ import { chromium } from "playwright-core";
 const BASE = process.argv[2] || "http://127.0.0.1:8080";
 const OUT = process.argv[3] || "../docs/screenshots";
 const TOKEN = process.env.PACKAGER_TOKEN || "";
-const DESKTOP = { width: 1360, height: 850 };
+const DESKTOP = { width: 1440, height: 900 };
 const PHONE = { width: 390, height: 844 };
 const BROWSERS = ["/usr/bin/chromium", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome"];
 
@@ -58,10 +58,14 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 			go("/"), () => shoot(page, "catalog"),
 			() => page.click("text=htop"), () => shoot(page, "catalog-package"),
 			() => page.click("nav >> text=Setup"), () => shoot(page, "setup"),
-			go("/admin"),
+			go("/admin"), () => shoot(page, "login"),
 			() => page.fill("#token", TOKEN), () => page.click("button[type=submit]"),
 			() => shoot(page, "packages"),
-			() => page.click("text=htop"), () => shoot(page, "package"),
+			() => page.keyboard.press("Control+k"), () => shoot(page, "command-menu"),
+			() => page.keyboard.press("Escape"),
+			() => page.click("a >> text=htop"), () => shoot(page, "package"),
+			() => page.click("button:has-text('Build')"), () => shoot(page, "build-dialog"),
+			() => page.keyboard.press("Escape"),
 			() => page.click("role=tab[name=History]"), () => page.click("details summary"), () => shoot(page, "history"),
 			go("/admin/builds"), () => shoot(page, "builds"),
 			() => get("/builds").then((builds) => {
@@ -78,16 +82,18 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 				return best && page.goto(BASE + "/admin/tuning/" + best.id).then(() => shoot(page, "tuning-session"));
 			}),
 			go("/admin/repos"), () => shoot(page, "repositories"),
-			() => page.click("role=tab[name=debian-13]"), () => page.click("role=tab[name='Used by']"),
-			() => page.locator("[data-dependencies='debian-13']").scrollIntoViewIfNeeded(), () => shoot(page, "dependencies"),
+			() => page.click("text=debian-13"), () => page.click("role=tab[name='Used by']"),
+			() => page.locator("[data-dependencies]").scrollIntoViewIfNeeded(), () => shoot(page, "dependencies"),
 			go("/admin/names"), () => shoot(page, "names"),
 			go("/admin/overrides"), () => shoot(page, "overrides"),
-			() => page.click("text=Light or dark"),
-			go("/admin/repos"), () => shoot(page, "repositories-light"),
-			() => page.click("text=Light or dark"),
+			() => page.click("role=button[name='Light or dark']"),
+			go("/admin"), () => shoot(page, "packages-light"),
+			go("/packages/htop"), () => shoot(page, "catalog-package-light"),
+			() => page.click("role=button[name='Light or dark']"),
 			() => page.setViewportSize(PHONE),
 			go("/"), () => shoot(page, "phone-catalog"),
-			go("/admin"), () => shoot(page, "phone-packages")
+			go("/admin"), () => shoot(page, "phone-packages"),
+			() => get("/builds").then((builds) => page.goto(BASE + "/admin/builds/" + builds[0].id)), () => shoot(page, "phone-build")
 		]);
 	}).finally(() => browser.close());
 }).then(() => {

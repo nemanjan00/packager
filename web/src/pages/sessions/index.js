@@ -1,30 +1,44 @@
 import { el, list, when } from "@nemanjan00/qrp";
-import { compact, relTime } from "@nemanjan00/qrp/format";
+import { compact } from "@nemanjan00/qrp/format";
 import { resource } from "@nemanjan00/qrp/resource";
-import {
-	Button, Card, CardContent, Table, TableBody, TableCell, TableHead, TableHeader, TableRow
-} from "@nemanjan00/qrp-shadcdn";
-import { Alert, AlertDescription, AlertTitle } from "@nemanjan00/qrp-shadcdn/reui/alert";
+import { Button } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
+import { Icons } from "@/components/icons/index.js";
+import { GroupHeader, Row, Time } from "@/components/list/index.js";
 import { Loaded, Nothing, Page, live } from "@/components/page/index.js";
-import { StatusBadge } from "@/components/status-badge/index.js";
+import { Note } from "@/components/properties/index.js";
+import { StatusIcon } from "@/components/status-icon/index.js";
+import { ago } from "@/utils/ago/index.js";
+import { groupByDay } from "@/utils/build-groups/index.js";
+import { askImport } from "@/utils/import-package/index.js";
+
+const SessionRow = (session) => Row({
+	href: "/admin/tuning/" + session.id,
+	icon: StatusIcon(() => session.status),
+	title: (session.kind === "import" ? "Import " : "Tune ") + session.package,
+	detail: () => session.summary || session.goal,
+	trailing: [
+		el("span", { class: "hidden md:inline" }, () => session.builds.length + (session.builds.length === 1 ? " build" : " builds")),
+		el("span", { class: "hidden w-16 text-right tabular-nums md:inline" }, () => compact(session.tokens)),
+		Time(() => ago(session.created))
+	]
+});
 
 export const SessionsPage = () => {
 	const sessions = live(api.getSessions);
 	const me = resource(api.me);
-	return Page({ title: "Tuning", description: () => me.data ? "An agent repairs or imports recipes, using " + me.data.model : "" },
-		when(() => me.data && !me.data.llm, () => Alert({ variant: "warning" },
-			AlertTitle("No LLM key"), AlertDescription("Set PACKAGER_LLM_KEY and restart to use tuning."))),
-		Loaded(sessions, () => when(() => sessions.data.length > 0, () => Card(CardContent(Table(
-			TableHeader(TableRow(TableHead("Package"), TableHead("Status"), TableHead("Goal"), TableHead("Builds"), TableHead("Tokens"), TableHead("Started"))),
-			TableBody(list(() => sessions.data, (session) => session.id, (session) => TableRow(
-				TableCell(el("a", { class: "font-medium hover:underline", href: "/admin/tuning/" + session.id }, session.package)),
-				TableCell(StatusBadge(() => session.status)),
-				TableCell({ class: "max-w-80 truncate text-muted-foreground" }, () => session.kind === "import" ? "Import" : session.goal),
-				TableCell({ class: "tabular-nums" }, () => session.builds.length),
-				TableCell({ class: "tabular-nums" }, () => compact(session.tokens)),
-				TableCell({ class: "text-muted-foreground" }, () => relTime(session.created)))))))),
-		() => Nothing({
-			title: "No sessions yet", description: "Start one from a package or a failed build.", action: Button({ as: "a", href: "/admin" }, "Packages")
-		}))));
+	return Page({
+		icon: Icons.Sparkles,
+		crumbs: [{ label: "Tuning" }],
+		actions: [
+			el("span", { class: "hidden text-xs text-fg-quaternary sm:inline" }, () => me.data ? me.data.model : ""),
+			Button({ size: "sm", variant: "outline", onclick: askImport }, Icons.Plus(), "Import")
+		]
+	},
+	when(() => me.data && !me.data.llm, () => el("div", { class: "p-4" }, Note({ tone: "warning", title: "No LLM key" }, "Set PACKAGER_LLM_KEY and restart to use tuning."))),
+	Loaded(sessions, () => when(() => sessions.data.length > 0,
+		() => el("div", {}, list(() => groupByDay(sessions.data, new Date()), (group) => group.title, (group) => el("div", {},
+			GroupHeader({ title: group.title, count: () => group.items.length }),
+			el("div", { class: "py-1" }, list(() => group.items, (session) => session.id, SessionRow))))),
+		() => Nothing("No sessions yet. Start one from a package or a failed build.", Button({ size: "sm", onclick: askImport }, "Import a package")))));
 };

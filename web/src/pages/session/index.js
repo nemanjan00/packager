@@ -1,49 +1,15 @@
 import { el, list, state, when } from "@nemanjan00/qrp";
-import { stickToBottom } from "@nemanjan00/qrp/behaviors/stick-to-bottom";
-import { compact } from "@nemanjan00/qrp/format";
-import {
-	Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Textarea, confirmDialog, toast
-} from "@nemanjan00/qrp-shadcdn";
-import { Alert, AlertDescription, AlertTitle } from "@nemanjan00/qrp-shadcdn/reui/alert";
+import { compact, relTime } from "@nemanjan00/qrp/format";
+import { Button, Tabs, TabsContent, TabsList, TabsTrigger, Textarea, confirmDialog, toast } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
+import { Activity } from "@/components/activity/index.js";
 import { DiffView } from "@/components/diff-view/index.js";
-import { Loaded, Page, live } from "@/components/page/index.js";
-import { StatusBadge } from "@/components/status-badge/index.js";
-import { showError } from "@/utils/errors/index.js";
+import { Icons } from "@/components/icons/index.js";
+import { Column, Heading, Loaded, Page, live } from "@/components/page/index.js";
+import { Note, Properties, Property } from "@/components/properties/index.js";
+import { StatusLabel } from "@/components/status-icon/index.js";
 import { decodeText } from "@/utils/base64/index.js";
-
-const SPEECH = { user: "You", assistant: "Agent" };
-
-const shortArguments = (text) => {
-	const flat = text.replace(/\s+/g, " ");
-	return flat.length > 140 ? flat.slice(0, 140) + "…" : flat;
-};
-
-const EventRow = (event) => {
-	if(SPEECH[event.kind]) {
-		return el("div", { class: "flex shrink-0 flex-col gap-0.5 rounded-md bg-muted/50 p-3 text-sm" },
-			el("span", { class: "text-xs font-medium text-muted-foreground" }, SPEECH[event.kind]),
-			el("p", { class: "break-words whitespace-pre-wrap" }, event.text));
-	}
-	if(event.kind === "error" && !event.name) {
-		return el("p", { class: "shrink-0 text-sm text-destructive", role: "status" }, event.text);
-	}
-	if(event.kind === "call") {
-		return el("p", { class: "shrink-0 truncate font-mono text-xs text-muted-foreground" },
-			el("span", { class: "font-semibold text-foreground" }, event.name), " ", shortArguments(event.text));
-	}
-	return el("details", { class: "min-w-0 shrink-0 pl-3 text-xs" },
-		el("summary", { class: "cursor-pointer " + (event.kind === "error" ? "text-destructive" : "text-muted-foreground") },
-			event.kind === "error" ? "refused or failed" : "result"),
-		el("pre", { class: "mt-1 max-h-80 overflow-auto rounded-md border p-2 font-mono leading-5" }, event.text));
-};
-
-const Transcript = (session) => {
-	const scroller = el("div", { class: "flex h-[60vh] flex-col gap-2 overflow-y-auto pr-1", tabindex: "0", role: "log", "aria-label": "Transcript" },
-		list(() => session().events.map((event, index) => ({ ...event, index })), (event) => event.index, EventRow));
-	stickToBottom(scroller);
-	return scroller;
-};
+import { showError } from "@/utils/errors/index.js";
 
 const changedFiles = (session) => {
 	const names = Object.keys({ ...session.original_files, ...session.files });
@@ -58,14 +24,20 @@ const fileText = (content) => {
 	return text === null ? "(binary file)" : text;
 };
 
-const FileDiffs = (session) => list(() => changedFiles(session()), (name) => name, (name) => el("div", { class: "flex flex-col gap-3" },
-	el("p", { class: "font-mono text-xs text-muted-foreground" }, "files/" + name),
-	DiffView(() => fileText(session().original_files[name]), () => fileText(session().files[name]))));
+const FileDiff = (name, before, after) => el("div", { class: "overflow-hidden rounded-xl border bg-level-1" },
+	el("div", { class: "flex h-9 items-center border-b px-3 font-mono text-xs text-fg-tertiary" }, name), DiffView(before, after));
+
+const Changes = (session) => el("div", { class: "flex flex-col gap-3" },
+	FileDiff("package.yaml", () => session().original_manifest, () => session().manifest),
+	when(() => session().original_overrides !== session().overrides,
+		() => FileDiff("overrides.yaml", () => session().original_overrides, () => session().overrides)),
+	list(() => changedFiles(session()), (name) => name,
+		(name) => FileDiff("files/" + name, () => fileText(session().original_files[name]), () => fileText(session().files[name]))));
 
 const Composer = (id, data) => {
 	const form = state({ text: "", busy: false });
-	const onsubmit = (event) => {
-		event.preventDefault();
+	const waiting = () => ["review", "applied"].includes(data.data.session.status);
+	const send = () => {
 		form.busy = true;
 		api.sendMessage(id, form.text)
 			.then(() => {
@@ -77,18 +49,45 @@ const Composer = (id, data) => {
 				form.busy = false;
 			});
 	};
-	const waiting = () => ["review", "applied"].includes(data.data.session.status);
-	return el("form", { class: "flex items-end gap-2", onsubmit },
-		Textarea({ bind: [form, "text"], rows: 2, "aria-label": "Message to the agent", placeholder: "Tell the agent what to do next", disabled: () => !waiting() }),
-		Button({ type: "submit", disabled: () => !waiting() || form.busy || !form.text.trim() }, "Send"));
+	const onsubmit = (event) => {
+		event.preventDefault();
+		send();
+	};
+	const onkeydown = (event) => {
+		if(event.key === "Enter" && (event.ctrlKey || event.metaKey) && form.text.trim() && waiting()) {
+			event.preventDefault();
+			send();
+		}
+	};
+	return el("form", { class: "sticky bottom-4 z-20 flex items-end gap-2 rounded-xl border bg-popover p-2 shadow-lg", onsubmit },
+		Textarea({
+			bind: [form, "text"], rows: 1, onkeydown, "aria-label": "Message to the agent", disabled: () => !waiting(),
+			placeholder: () => waiting() ? "Tell the agent what to do next" : "The agent is working",
+			class: "min-h-8 border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
+		}),
+		Button({ type: "submit", size: "sm", disabled: () => !waiting() || form.busy || !form.text.trim() }, "Send"));
 };
 
-const Outcome = (session, data) => el("div", { class: "flex flex-col gap-3 empty:hidden" },
-	when(() => session().needs_human, (text) => Alert({ variant: "warning" }, AlertTitle("Needs your decision"), AlertDescription(text))),
-	when(() => session().summary, (text) => Alert({ variant: "default" }, AlertTitle("Summary"),
-		AlertDescription(el("p", { class: "whitespace-pre-wrap" }, text)))),
-	when(() => data.data.risks.join("\n"), (risks) => Alert({ variant: "warning" }, AlertTitle("Look at these closely"),
-		AlertDescription(el("ul", { class: "list-disc pl-4" }, ...risks.split("\n").map((risk) => el("li", {}, risk)))))));
+const Panel = (data) => {
+	const session = () => data.data.session;
+	return el("div", { class: "divide-y" },
+		el("div", { class: "flex flex-col gap-2 p-3 empty:hidden" },
+			when(() => session().needs_human, (text) => Note({ tone: "warning", title: "Needs your decision" }, text)),
+			when(() => data.data.risks.join("\n"), (risks) => Note({ tone: "warning", title: "Look at these closely" },
+				el("ul", { class: "list-disc pl-4" }, ...risks.split("\n").map((risk) => el("li", {}, risk)))))),
+		Properties("Session",
+			Property("Status", StatusLabel(() => session().status)),
+			Property("Package", el("a", { class: "text-link hover:underline", href: "/admin/packages/" + session().package }, session().package)),
+			Property("Started", () => relTime(session().created)),
+			Property("Model", el("span", { class: "font-mono text-xs" }, session().model)),
+			Property("Tokens", () => compact(session().tokens))),
+		el("section", { class: "flex flex-col px-2 py-3" },
+			el("h2", { class: "px-2 pb-1 text-xs font-medium text-fg-tertiary" }, "Test builds"),
+			list(() => session().builds, (build) => build, (build) => el("a", {
+				href: "/admin/builds/" + build, class: "flex h-7 items-center gap-2 rounded-md px-2 font-mono text-xs text-fg-secondary hover:bg-secondary"
+			}, Icons.Hammer({ class: "size-3.5 text-fg-quaternary" }), build)),
+			when(() => session().builds.length === 0, () => el("p", { class: "px-2 text-fg-quaternary" }, "None yet"))));
+};
 
 export const SessionPage = (id) => {
 	const data = live(() => api.getSession(id));
@@ -103,31 +102,25 @@ export const SessionPage = (id) => {
 		})
 		.catch(showError);
 	const discard = () => confirmDialog({
-		title: "Discard this draft?", description: "The package keeps its current manifest.", confirmText: "Discard", destructive: true
+		title: "Discard this draft?", description: "The package keeps its current recipe.", confirmText: "Discard", destructive: true
 	}).then((yes) => yes ? act("discard", "Discarded") : null);
 	return Page({
-		title: [() => data.data ? session().package : "Session", when(() => Boolean(data.data), () => StatusBadge(() => session().status))],
-		description: () => data.data ? session().model + ", " + compact(session().tokens) + " tokens" : "",
+		icon: Icons.Sparkles,
+		crumbs: [{ label: "Tuning", href: "/admin/tuning" }, { label: () => data.data ? session().package : "Session" }],
 		actions: [
-			when(() => is("running"), () => Button({ size: "sm", variant: "outline", onclick: () => act("stop", "Stopping") }, "Stop")),
-			when(() => is("review"), () => Button({ size: "sm", variant: "outline", onclick: discard }, "Discard")),
-			when(() => is("review") && changed(), () => Button({ size: "sm", onclick: () => act("apply", "Draft applied") }, "Apply draft")),
+			when(() => is("running"), () => Button({ size: "sm", variant: "outline", onclick: () => act("stop", "Stopping") }, Icons.Square(), "Stop")),
+			when(() => is("review"), () => Button({ size: "sm", variant: "ghost", onclick: discard }, "Discard")),
+			when(() => is("review") && changed(), () => Button({ size: "sm", onclick: () => act("apply", "Draft applied") }, Icons.Check(), "Apply draft")),
 			when(() => is("applied"), () => Button({ size: "sm", as: "a", href: "/admin/packages/" + session().package }, "Open package"))
-		]
-	}, Loaded(data, () => el("div", { class: "grid items-start gap-4 xl:grid-cols-2" },
-		Card(CardHeader(CardTitle("Agent"), CardDescription(() => session().goal || "Import")),
-			CardContent({ class: "flex flex-col gap-4" }, Transcript(session), Composer(id, data))),
-		el("div", { class: "flex min-w-0 flex-col gap-4" },
-			Outcome(session, data),
-			Card(CardHeader(CardTitle("Changes"), CardDescription("Compared with the start of the session")),
-				CardContent({ class: "flex flex-col gap-3" },
-					el("p", { class: "font-mono text-xs text-muted-foreground" }, "package.yaml"),
-					DiffView(() => session().original_manifest, () => session().manifest),
-					el("p", { class: "font-mono text-xs text-muted-foreground" }, "overrides.yaml"),
-					DiffView(() => session().original_overrides, () => session().overrides),
-					FileDiffs(session))),
-			Card(CardHeader(CardTitle("Test builds")),
-				CardContent({ class: "flex flex-col gap-1 text-sm" }, list(() => session().builds, (build) => build,
-					(build) => el("a", { class: "font-mono text-xs hover:underline", href: "/admin/builds/" + build }, build)),
-				when(() => session().builds.length === 0, () => el("p", { class: "text-muted-foreground" }, "None yet"))))))));
+		],
+		panel: when(() => Boolean(data.data), () => Panel(data))
+	}, Loaded(data, () => Column(
+		Heading({ title: (session().kind === "import" ? "Import " : "Tune ") + session().package, subtitle: () => session().goal }),
+		when(() => session().summary, (text) => Note({ tone: "info", title: "Summary" }, el("p", { class: "whitespace-pre-wrap" }, text))),
+		Tabs({ defaultValue: "activity" },
+			TabsList({ variant: "line", class: "w-full justify-start border-b" },
+				TabsTrigger({ value: "activity", class: "flex-none" }, "Activity"), TabsTrigger({ value: "changes", class: "flex-none" }, "Changes")),
+			TabsContent({ value: "activity", class: "pt-3" }, Activity(() => session().events)),
+			TabsContent({ value: "changes", class: "pt-3" }, Changes(session))),
+		Composer(id, data))));
 };

@@ -10,6 +10,8 @@
 		"test": "vitest run"
 	},
 	"dependencies": {
+		"@fontsource-variable/inter": "^6.0.1",
+		"@fontsource/jetbrains-mono": "^6.0.1",
 		"@nemanjan00/qrp": "^0.16.2",
 		"@nemanjan00/qrp-shadcdn": "^0.5.2",
 		"lucide": "^1.96.0"

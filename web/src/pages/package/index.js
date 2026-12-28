@@ -1,44 +1,32 @@
-import { el, list, navigate, onChange, state, when } from "@nemanjan00/qrp";
+import { el, list, onChange, state, when } from "@nemanjan00/qrp";
 import { relTime } from "@nemanjan00/qrp/format";
-import { resource } from "@nemanjan00/qrp/resource";
-import {
-	Button, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle, Checkbox, Label, Table, TableBody, TableCell,
-	TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger, promptDialog, toast
-} from "@nemanjan00/qrp-shadcdn";
-import { Alert, AlertDescription, AlertTitle } from "@nemanjan00/qrp-shadcdn/reui/alert";
+import { Button, Tabs, TabsContent, TabsList, TabsTrigger, toast } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
-import { BuildTable } from "@/components/build-table/index.js";
+import { BuildList } from "@/components/build-list/index.js";
 import { CodeEditor } from "@/components/code-editor/index.js";
 import { FileList } from "@/components/file-list/index.js";
 import { HistoryList } from "@/components/history-list/index.js";
-import { Loaded, Nothing, Page, live } from "@/components/page/index.js";
-import { StatusBadge } from "@/components/status-badge/index.js";
-import { TargetPicker } from "@/components/target-picker/index.js";
+import { Icons } from "@/components/icons/index.js";
+import { Column, Heading, Loaded, Nothing, Page, live } from "@/components/page/index.js";
+import { Chips, Note, Properties, Property } from "@/components/properties/index.js";
+import { StartBuild } from "@/components/start-build/index.js";
+import { StatusIcon, StatusLabel, buildState } from "@/components/status-icon/index.js";
 import { showError } from "@/utils/errors/index.js";
+import { askTune } from "@/utils/import-package/index.js";
 
-const askTune = (name) => {
-	promptDialog({
-		title: "Tune " + name,
-		description: "The agent edits a draft and rebuilds until it passes.",
-		fields: { goal: { label: "What should it do?", placeholder: "Make it build everywhere" } },
-		submitText: "Start",
-		onSubmit: (values) => api.startSession({ kind: "tune", package: name, goal: values.goal || "" })
-			.catch((error) => Promise.reject(new Error(error.data ? error.data.error : "The server cannot be reached")))
-	}).then((session) => {
-		if(session) {
-			navigate("/admin/tuning/" + session.id);
-		}
-	});
-};
+const REFRESH = 5000;
 
-const Manifest = (name, data) => {
+const Recipe = (name, data) => {
 	const draft = state({ base: data.data.manifest, text: data.data.manifest, busy: false });
 	const dirty = () => draft.text !== draft.base;
-	// Follow outside changes, such as a saved tuning session, unless there are local edits.
+	const reset = (text) => {
+		draft.base = text;
+		draft.text = text;
+	};
+	// Follow outside changes, such as a push or a saved tuning session, unless there are local edits.
 	onChange(() => data.data.manifest, (text) => {
 		if(!dirty()) {
-			draft.base = text;
-			draft.text = text;
+			reset(text);
 		}
 	});
 	const save = () => {
@@ -55,82 +43,70 @@ const Manifest = (name, data) => {
 				draft.busy = false;
 			});
 	};
-	const revert = () => {
-		draft.base = data.data.manifest;
-		draft.text = data.data.manifest;
-	};
-	return Card(
-		CardHeader(CardTitle("Manifest"), CardDescription("Checked when you save"),
-			CardAction({ class: "flex gap-2" },
-				Button({ size: "sm", variant: "ghost", disabled: () => !dirty(), onclick: revert }, "Revert"),
-				Button({ size: "sm", disabled: () => !dirty() || draft.busy, onclick: save }, "Save"))),
-		CardContent(CodeEditor({ bind: [draft, "text"], label: "Manifest", class: "h-[65vh]" })));
-};
-
-const StartBuild = (name) => {
-	const targets = resource(() => api.getTargets().then((all) => {
-		all.forEach((target) => {
-			choice.picked[target.id] = target.native;
-		});
-		return all;
-	}));
-	const choice = state({ picked: {}, publish: false, busy: false });
-	const picked = () => Object.keys(choice.picked).filter((id) => choice.picked[id]);
-	const start = () => {
-		choice.busy = true;
-		api.startBuild({ package: name, targets: picked(), publish: choice.publish })
-			.then((build) => navigate("/admin/builds/" + build.id))
-			.catch(showError)
-			.finally(() => {
-				choice.busy = false;
-			});
-	};
-	return Card(
-		CardHeader(CardTitle("New build"), CardDescription("Builds the saved manifest")),
-		CardContent({ class: "flex flex-col gap-4" },
-			Loaded(targets, () => TargetPicker(() => targets.data, choice)),
-			el("div", { class: "flex items-center gap-2" },
-				Checkbox({ id: "publish", checked: [choice, "publish"] }),
-				Label({ for: "publish", class: "font-normal" }, "Publish if everything passes")),
-			Button({ disabled: () => choice.busy || picked().length === 0, onclick: start }, () => "Build " + picked().length + " targets")));
-};
-
-const PublishedList = (data) => {
-	return Card(CardContent(when(() => data.data.published.length > 0, () => Table(
-		TableHeader(TableRow(TableHead("Target"), TableHead("Version"), TableHead("Published"), TableHead("Last check"))),
-		TableBody(list(() => data.data.published, (entry) => entry.target, (entry) => TableRow(
-			TableCell({ class: "font-medium" }, entry.target),
-			TableCell(el("a", { class: "tabular-nums hover:underline", href: () => "/admin/builds/" + entry.build },
-				() => entry.version + "-" + entry.release + (entry.rebuild ? " rebuild " + entry.rebuild : ""))),
-			TableCell({ class: "text-muted-foreground" }, () => relTime(entry.published_at)),
-			TableCell(when(() => entry.checked_at ? (entry.check_error ? "failed" : "passed") : null,
-				() => StatusBadge(() => entry.check_error ? "failed" : "passed"),
-				() => el("span", { class: "text-muted-foreground" }, "Not yet"))))))),
-	() => Nothing({ title: "Nothing published", description: "Publish a passed build to put it in the repositories." }))));
+	return el("div", { class: "overflow-hidden rounded-xl border bg-level-1" },
+		el("div", { class: "flex h-10 items-center gap-2 border-b px-3" },
+			el("span", { class: "font-mono text-xs text-fg-tertiary" }, "package.yaml"),
+			when(dirty, () => el("span", { class: "size-1.5 rounded-full bg-state-warning", title: "Unsaved changes" })),
+			el("span", { class: "ml-auto flex gap-1" },
+				Button({ size: "sm", variant: "ghost", disabled: () => !dirty(), onclick: () => reset(data.data.manifest) }, "Revert"),
+				Button({ size: "sm", variant: "secondary", disabled: () => !dirty() || draft.busy, onclick: save }, "Save"))),
+		CodeEditor({ bind: [draft, "text"], label: "Recipe", class: "h-[62vh] rounded-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" }));
 };
 
 const Builds = (name) => {
 	const builds = live(() => api.getPackageBuilds(name));
-	return Card(CardContent(Loaded(builds, () => when(() => builds.data.length > 0,
-		() => BuildTable(() => builds.data),
-		() => Nothing({ title: "No builds yet", description: "Pick targets and start one." })))));
+	return el("div", { class: "overflow-hidden rounded-xl border" }, Loaded(builds, () => when(() => builds.data.length > 0,
+		() => BuildList(() => builds.data), () => Nothing("No builds yet"))));
+};
+
+/** One entry per target, with all the packages it got. */
+const byTarget = (published) => published.reduce((rows, entry) => {
+	const row = rows.find((candidate) => candidate.target === entry.target);
+	return row ? rows : rows.concat(entry);
+}, []);
+
+const PublishedRow = (entry) => el("a", { href: () => "/admin/builds/" + entry.build, class: "flex h-7 items-center gap-2 rounded-md px-2 hover:bg-secondary" },
+	StatusIcon(() => entry.check_error ? "failed" : "published"),
+	el("span", { class: "min-w-0 truncate text-fg-secondary" }, entry.target),
+	el("span", { class: "ml-auto shrink-0 font-mono text-xs text-fg-quaternary" }, () => entry.version + (entry.rebuild ? "+" + entry.rebuild : "")));
+
+const MAKES = [["packages", "Splits off"], ["services", "Services"], ["users", "Users"], ["setuid", "Setuid"], ["scripts", "Scripts"]];
+
+const Panel = (data) => {
+	const item = () => data.data;
+	return el("div", { class: "divide-y" },
+		Properties("Properties",
+			Property("Status", StatusLabel(() => buildState(item().last_build))),
+			Property("Version", el("span", { class: "font-mono text-xs" }, () => item().version + "-" + item().release)),
+			Property("License", () => item().license),
+			when(() => item().homepage, (homepage) => Property("Homepage", el("a", {
+				class: "break-all text-link hover:underline", href: homepage, target: "_blank", rel: "noopener noreferrer"
+			}, homepage.replace(/^https?:\/\/|\/$/g, "")))),
+			when(() => item().last_build && item().last_build.created, (created) => Property("Last build", () => relTime(created))),
+			...MAKES.map(([key, label]) => when(() => item().makes[key].join("\n"), (names) => Property(label, Chips(names.split("\n")))))),
+		el("section", { class: "flex flex-col px-2 py-3" },
+			el("h2", { class: "px-2 pb-1 text-xs font-medium text-fg-tertiary" }, "Published"),
+			when(() => item().published.length > 0, () => list(() => byTarget(item().published), (entry) => entry.target, PublishedRow),
+				() => el("p", { class: "px-2 text-fg-quaternary" }, "Not in any repository yet"))));
 };
 
 export const PackagePage = (name) => {
-	const data = live(() => api.getPackage(name), 5000);
+	const data = live(() => api.getPackage(name), REFRESH);
+	const count = (number) => el("span", { class: "text-fg-quaternary" }, number);
 	return Page({
-		title: name,
-		description: () => data.data ? data.data.summary : "",
-		actions: [Button({ size: "sm", variant: "outline", onclick: () => askTune(name) }, "Tune with AI")]
-	}, Loaded(data, () => el("div", { class: "flex min-w-0 flex-col gap-6" },
-		when(() => data.data.error, (error) => Alert({ variant: "destructive" }, AlertTitle("The manifest is not valid"), AlertDescription(error))),
-		Tabs({ defaultValue: "manifest" },
-			TabsList(TabsTrigger({ value: "manifest" }, "Manifest"), TabsTrigger({ value: "files" }, "Files"), TabsTrigger({ value: "history" }, "History"), TabsTrigger({ value: "builds" }, "Builds"),
-				TabsTrigger({ value: "published" }, "Published")),
-			TabsContent({ value: "manifest" }, el("div", { class: "grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]" },
-				Manifest(name, data), StartBuild(name))),
-			TabsContent({ value: "files" }, FileList(name, data)),
-			TabsContent({ value: "history" }, HistoryList(name)),
-			TabsContent({ value: "builds" }, Builds(name)),
-			TabsContent({ value: "published" }, PublishedList(data))))));
+		icon: Icons.Package,
+		crumbs: [{ label: "Packages", href: "/admin" }, { label: name }],
+		actions: [Button({ size: "sm", variant: "outline", onclick: () => askTune(name) }, Icons.Sparkles(), "Tune"), StartBuild(name)],
+		panel: when(() => Boolean(data.data), () => Panel(data))
+	}, Loaded(data, () => Column(
+		Heading({ title: name, subtitle: () => data.data.summary }),
+		when(() => data.data.error, (error) => Note({ tone: "danger", title: "The recipe is not valid" }, error)),
+		Tabs({ defaultValue: "recipe" },
+			TabsList({ variant: "line", class: "w-full justify-start border-b" },
+				...[["recipe", "Recipe"], ["files", ["Files ", count(() => Object.keys(data.data.files).length)]], ["builds", "Builds"], ["history", "History"]]
+					.map(([value, label]) => TabsTrigger({ value, class: "flex-none" }, label))),
+			TabsContent({ value: "recipe", class: "pt-3" }, Recipe(name, data)),
+			TabsContent({ value: "files", class: "pt-3" }, FileList(name, data)),
+			TabsContent({ value: "builds", class: "pt-3" }, Builds(name)),
+			TabsContent({ value: "history", class: "pt-3" }, HistoryList(name))))));
 };

@@ -41,6 +41,8 @@ deb:
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
     RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl && apt-file update
+    # Newer Ubuntu has coreutils written in Rust, which fail on large inode numbers on 32-bit.
+    RUN if apt-cache show coreutils-from-gnu > /dev/null 2>&1; then apt-get install -y --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-; fi
   install: |
     apt-get install -y --no-install-recommends "$@"
   resolve: |

@@ -228,6 +228,9 @@ struct PackageView {
     manifest: String,
     /// Name -> base64 content.
     files: Files,
+    license: String,
+    /// What it does to a system, for a quick look.
+    makes: Value,
 }
 
 fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
@@ -247,6 +250,14 @@ fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
         published,
         manifest,
         files: app.store.files(name)?,
+        license: m.map(|m| m.license.clone()).unwrap_or_default(),
+        makes: json!({
+            "packages": m.map(|m| m.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+            "services": m.map(|m| m.services.iter().map(|s| s.unit.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+            "users": m.map(|m| m.users.iter().map(|u| u.name.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+            "setuid": m.map(|m| m.permissions.iter().filter(|p| p.mode.len() == 4).map(|p| p.path.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+            "scripts": m.map(|m| m.scripts.all().into_iter().filter(|(_, s)| !s.is_empty()).map(|(n, _)| n).collect::<Vec<_>>()).unwrap_or_default(),
+        }),
     })
 }
 
