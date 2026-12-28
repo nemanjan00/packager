@@ -115,6 +115,9 @@ Set `PACKAGER_PUBLIC_RECIPES=true` to let anyone clone. Pushing always needs the
 
 ![History of a package, with the changes of each commit](docs/screenshots/history.png)
 
+Tests can look at `$EMULATED`, which is 1 when the target runs under QEMU: things like setuid
+programs and tracing do not work there.
+
 ## Distros
 
 Everything distro-specific is in `builders.yaml`. Builders inherit, so a new release is one

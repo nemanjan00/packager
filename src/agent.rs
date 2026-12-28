@@ -229,7 +229,7 @@ Manifest fields:
     A script starts in the unpacked source. DESTDIR, LIBDIR, JOBS, NAME, VERSION and compiler flags are set. It must install into $DESTDIR with prefix /usr.
   runtime: {requires, recommends, suggests, ignore}: lists of {needs: capability or [alternatives], for: reason}
     Only for what scanning cannot see: dlopen'd libraries as soname(libx.so.1), commands as cmd(x), and so on. Interpreters, Python requirements and Perl modules are found automatically; ignore lists the ones that are not really needed
-  test: shell lines run in a clean image with only the package installed
+  test: shell lines run in a clean image with only the package installed. $EMULATED is 1 under QEMU, where setuid programs and tracing do not work
   compare: {equivalent_libs: [[liba, libb]], ignore_files: [globs]}
 Overrides map a capability to a package name for one scope: a distro (ubuntu also uses debian's), a release (debian-13) or a target. Use them only when lookup is ambiguous or wrong.
 

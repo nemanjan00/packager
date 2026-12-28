@@ -56,6 +56,8 @@ test:
   - test "$(stat -c %U:%a /var/lib/pkgdemod)" = _pkgdemod:750
   - pkgdemod-py | grep -x 42
   - pkgdemod-pl | grep -xF '{"answer":42}'
-  - python3 -c 'import os; os.setuid(65534); os.execv("/usr/bin/pkgdemod-setuid", ["x"])' | grep '^0 '
+  - test "$(stat -c %U:%a /usr/bin/pkgdemod-setuid)" = root:4755
+  # QEMU's user emulation ignores setuid bits, unless the host registered it with the C flag.
+  - test $EMULATED = 1 || python3 -c 'import os; os.setuid(65534); os.execv("/usr/bin/pkgdemod-setuid", ["x"])' | grep '^0 '
   - test "$(stat -c %G:%a /usr/bin/pkgdemod-setgid)" = _pkgdemod:2755
   - test "$(cat /var/tmp/pkgdemod.log)" = "$(printf 'pre_install\npost_install with user 100%%\n')"

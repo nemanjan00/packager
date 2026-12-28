@@ -56,14 +56,14 @@ chromium.launch({ executablePath: process.env.CHROME || BROWSERS.find(existsSync
 		watch(page);
 		return inOrder([
 			go("/"), () => shoot(page, "catalog"),
-			() => page.click("text=htop"), () => shoot(page, "catalog-package"),
+			() => page.click("text=Command-line JSON"), () => shoot(page, "catalog-package"),
 			() => page.click("nav >> text=Setup"), () => shoot(page, "setup"),
 			go("/admin"), () => shoot(page, "login"),
 			() => page.fill("#token", TOKEN), () => page.click("button[type=submit]"),
 			() => shoot(page, "packages"),
 			() => page.keyboard.press("Control+k"), () => shoot(page, "command-menu"),
 			() => page.keyboard.press("Escape"),
-			() => page.click("a >> text=htop"), () => shoot(page, "package"),
+			() => page.goto(BASE + "/admin/packages/jq"), () => shoot(page, "package"),
 			() => page.click("button:has-text('Build')"), () => shoot(page, "build-dialog"),
 			() => page.keyboard.press("Escape"),
 			() => page.click("role=tab[name=History]"), () => page.click("details summary"), () => shoot(page, "history"),

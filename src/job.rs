@@ -769,7 +769,8 @@ install_files /tmp/new/*"#,
             let name = f.file_name().and_then(|n| n.to_str()).context("package file name")?;
             copy_in.push((f.clone(), format!("/tmp/{name}")));
         }
-        let mut script = format!("{}\nexport LC_ALL=C.UTF-8\n", self.target.builder.test);
+        let mut script =
+            format!("{}\nexport LC_ALL=C.UTF-8 EMULATED={}\n", self.target.builder.test, u8::from(self.target.is_emulated()));
         // Each test gets its own shell, so exit codes and options stay separate.
         for t in &self.manifest.test {
             script += &format!("echo {}\nbash -euo pipefail -c {}\n", shell_quote(&format!("+ {t}")), shell_quote(t));
