@@ -12,10 +12,12 @@ import { ago } from "@/utils/ago/index.js";
 import { groupByDay } from "@/utils/build-groups/index.js";
 import { askImport } from "@/utils/import-package/index.js";
 
+const KINDS = { import: "Import", tune: "Tune", update: "Update" };
+
 const SessionRow = (session) => Row({
 	href: "/admin/tuning/" + session.id,
 	icon: StatusIcon(() => session.status),
-	title: (session.kind === "import" ? "Import " : "Tune ") + session.package,
+	title: KINDS[session.kind] + " " + session.package,
 	detail: () => session.summary || session.goal,
 	trailing: [
 		el("span", { class: "hidden md:inline" }, () => session.builds.length + (session.builds.length === 1 ? " build" : " builds")),

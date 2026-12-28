@@ -31,6 +31,7 @@ use crate::repo::{Published, Repo};
 use crate::sign::Signer;
 use crate::store::{Conflict, Store};
 use crate::target::{Target, native_arch, prefer_native, select};
+use crate::updates::{Found, Updates};
 use crate::util::{push_new, sha256};
 
 pub struct App {
@@ -46,6 +47,7 @@ pub struct App {
     /// Whether anyone may clone the recipes.
     pub public_recipes: bool,
     pub recheck: Notify,
+    pub updates: Arc<Updates>,
 }
 
 type S = State<Arc<App>>;
@@ -87,6 +89,16 @@ impl App {
         sha256(format!("cookie:{}", self.token).as_bytes())
     }
 
+    /// Looks upstream for every package.
+    pub async fn look_for_updates(&self) -> anyhow::Result<()> {
+        for name in self.store.names()? {
+            if let Some(m) = self.store.manifest(&name)?.and_then(|t| Manifest::parse(&t).ok()) {
+                self.updates.check(&m).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn is_token(&self, t: &str) -> bool {
         same(t.trim(), &self.token)
     }
@@ -119,6 +131,8 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/packages", get(packages))
         .route("/packages/{name}", get(package).put(save_package))
         .route("/packages/{name}/files/{file}", axum::routing::put(save_file).delete(delete_file))
+        .route("/packages/{name}/update", post(update_package))
+        .route("/updates/check", post(check_updates))
         .route("/packages/{name}/history", get(history))
         .route("/commits/{id}", get(commit))
         .route("/overrides", get(overrides).put(save_overrides))
@@ -231,6 +245,9 @@ struct PackageView {
     license: String,
     /// What it does to a system, for a quick look.
     makes: Value,
+    update: Option<Found>,
+    /// The version it can move to.
+    newer: Option<String>,
 }
 
 fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
@@ -250,6 +267,8 @@ fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
         published,
         manifest,
         files: app.store.files(name)?,
+        update: app.updates.get(name),
+        newer: m.and_then(|m| app.updates.available(m)).map(|(v, _)| v),
         license: m.map(|m| m.license.clone()).unwrap_or_default(),
         makes: json!({
             "packages": m.map(|m| m.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
@@ -301,6 +320,17 @@ async fn save_file(State(app): S, Path((name, file)): Path<(String, String)>, Js
 
 async fn delete_file(State(app): S, Path((name, file)): Path<(String, String)>) -> Api {
     app.store.save_file(&name, &file, None)?;
+    ok()
+}
+
+async fn update_package(State(app): S, Path(name): Path<String>) -> Api {
+    let m = Manifest::parse(&app.store.manifest(&name)?.ok_or_else(|| not_found("package"))?)?;
+    let (version, url) = app.updates.available(&m).ok_or_else(|| anyhow!("{name} is up to date"))?;
+    Ok(Json(json!(app.harness.start_update(&name, &version, &url).await?)))
+}
+
+async fn check_updates(State(app): S) -> Api {
+    app.look_for_updates().await?;
     ok()
 }
 

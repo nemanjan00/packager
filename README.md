@@ -185,6 +185,17 @@ The two system tests publish demo packages, so run them on a service made for te
 The UI uses [qrp](https://github.com/nemanjan00/qrp) and
 [qrp-shadcdn](https://github.com/nemanjan00/qrp-shadcdn).
 
+## Updates
+
+Once a day the service looks for new upstream versions. GitHub sources work by themselves;
+others name a page and a pattern under `update:`. One click on **Update** moves the recipe to
+the new version and builds it, also as an upgrade of what is published. If that passes, it is
+saved and published. If it breaks, the agent gets the logs, reads what changed upstream and
+repairs the recipe, and it is published once everything passes.
+
+`PACKAGER_AUTO_UPDATE=true` starts updates without the click. The agent then works unattended,
+which not every LLM plan allows; Kimi's coding plan does not.
+
 ## Keeping packages working
 
 Published packages are reinstalled and retested daily against the current distros. If one

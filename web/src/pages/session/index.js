@@ -11,6 +11,8 @@ import { StatusLabel } from "@/components/status-icon/index.js";
 import { decodeText } from "@/utils/base64/index.js";
 import { showError } from "@/utils/errors/index.js";
 
+const KINDS = { import: "Import", tune: "Tune", update: "Update" };
+
 const changedFiles = (session) => {
 	const names = Object.keys({ ...session.original_files, ...session.files });
 	return names.filter((name) => session.original_files[name] !== session.files[name]).sort();
@@ -115,7 +117,7 @@ export const SessionPage = (id) => {
 		],
 		panel: when(() => Boolean(data.data), () => Panel(data))
 	}, Loaded(data, () => Column(
-		Heading({ title: (session().kind === "import" ? "Import " : "Tune ") + session().package, subtitle: () => session().goal }),
+		Heading({ title: KINDS[session().kind] + " " + session().package, subtitle: () => session().goal }),
 		when(() => session().summary, (text) => Note({ tone: "info", title: "Summary" }, el("p", { class: "whitespace-pre-wrap" }, text))),
 		Tabs({ defaultValue: "activity" },
 			TabsList({ variant: "line", class: "w-full justify-start border-b" },

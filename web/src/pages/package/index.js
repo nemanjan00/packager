@@ -1,4 +1,4 @@
-import { el, list, onChange, state, when } from "@nemanjan00/qrp";
+import { el, list, navigate, onChange, state, when } from "@nemanjan00/qrp";
 import { relTime } from "@nemanjan00/qrp/format";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger, toast } from "@nemanjan00/qrp-shadcdn";
 import api from "@/services/api/index.js";
@@ -59,6 +59,24 @@ const Builds = (name) => {
 		() => BuildList(() => builds.data), () => Nothing("No builds yet"))));
 };
 
+const Update = (name, data) => {
+	const view = state({ busy: false });
+	const start = () => {
+		view.busy = true;
+		api.updatePackage(name)
+			.then((session) => navigate("/admin/tuning/" + session.id))
+			.catch(showError)
+			.finally(() => {
+				view.busy = false;
+			});
+	};
+	return when(() => data.data.newer, (newer) => el("div", { class: "flex items-center gap-4 rounded-lg border border-link/40 bg-tint px-3 py-2.5" },
+		el("div", { class: "min-w-0" },
+			el("p", { class: "font-medium" }, "Version " + newer + " is out"),
+			el("p", { class: "text-fg-secondary" }, "It is built and tested as an upgrade first. If it breaks, the agent repairs the recipe. Then it is published.")),
+		Button({ size: "sm", class: "ml-auto shrink-0", disabled: () => view.busy, onclick: start }, Icons.ArrowUpRight(), "Update")));
+};
+
 /** One entry per target, with all the packages it got. */
 const byTarget = (published) => published.reduce((rows, entry) => {
 	const row = rows.find((candidate) => candidate.target === entry.target);
@@ -82,6 +100,7 @@ const Panel = (data) => {
 			when(() => item().homepage, (homepage) => Property("Homepage", el("a", {
 				class: "break-all text-link hover:underline", href: homepage, target: "_blank", rel: "noopener noreferrer"
 			}, homepage.replace(/^https?:\/\/|\/$/g, "")))),
+			when(() => item().update && item().update.error, (error) => Property("Updates", el("span", { class: "text-fg-tertiary" }, error))),
 			when(() => item().last_build && item().last_build.created, (created) => Property("Last build", () => relTime(created))),
 			...MAKES.map(([key, label]) => when(() => item().makes[key].join("\n"), (names) => Property(label, Chips(names.split("\n")))))),
 		el("section", { class: "flex flex-col px-2 py-3" },
@@ -101,6 +120,7 @@ export const PackagePage = (name) => {
 	}, Loaded(data, () => Column(
 		Heading({ title: name, subtitle: () => data.data.summary }),
 		when(() => data.data.error, (error) => Note({ tone: "danger", title: "The recipe is not valid" }, error)),
+		Update(name, data),
 		Tabs({ defaultValue: "recipe" },
 			TabsList({ variant: "line", class: "w-full justify-start border-b" },
 				...[["recipe", "Recipe"], ["files", ["Files ", count(() => Object.keys(data.data.files).length)]], ["builds", "Builds"], ["history", "History"]]

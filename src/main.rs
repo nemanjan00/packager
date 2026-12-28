@@ -16,6 +16,7 @@ mod server;
 mod sign;
 mod store;
 mod target;
+mod updates;
 mod util;
 
 use std::path::PathBuf;
@@ -84,6 +85,10 @@ struct ServeArgs {
     /// Let anyone clone the recipes from /recipes.git; pushing always needs the token
     #[arg(long, env = "PACKAGER_PUBLIC_RECIPES")]
     public_recipes: bool,
+    /// Start updates by themselves when upstream has a new release. The agent then repairs
+    /// broken ones unattended, which some LLM plans do not allow
+    #[arg(long, env = "PACKAGER_AUTO_UPDATE")]
+    auto_update: bool,
     /// Maintainer that imported packages get
     #[arg(long, default_value = "Packager Prototype <packager@localhost>", env = "PACKAGER_MAINTAINER")]
     maintainer: String,
@@ -234,9 +239,13 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
         token,
         url: a.url,
         public_recipes: a.public_recipes,
+        updates: Arc::new(updates::Updates::open(data.join("updates.json"))?),
         recheck: Default::default(),
     });
     tokio::spawn(maintain(app.clone(), a.check_hours));
+    if a.check_hours > 0 {
+        tokio::spawn(watch_updates(app.clone(), a.check_hours, a.auto_update));
+    }
     let listener = tokio::net::TcpListener::bind(&a.listen).await.with_context(|| a.listen.clone())?;
     println!("packager on http://{}, signing key {}", a.listen, app.signer.fingerprint);
     tokio::select! {
@@ -282,5 +291,34 @@ async fn maintain(app: Arc<server::App>, hours: u64) {
         if let Err(e) = app.builds.recheck(None).await {
             eprintln!("recheck: {e:#}");
         }
+    }
+}
+
+/// Looks for new upstream releases once per interval, counted across restarts.
+async fn watch_updates(app: Arc<server::App>, hours: u64, start: bool) {
+    let every = chrono::Duration::hours(hours as i64);
+    loop {
+        let due = app.updates.last_check().is_none_or(|t| chrono::Utc::now() - t >= every);
+        if due {
+            if let Err(e) = app.look_for_updates().await {
+                eprintln!("updates: {e:#}");
+            }
+            for name in app.store.names().unwrap_or_default().into_iter().filter(|_| start) {
+                let m = app.store.manifest(&name).ok().flatten().and_then(|t| manifest::Manifest::parse(&t).ok());
+                let tried = |v: &str| {
+                    app.harness
+                        .list()
+                        .iter()
+                        .any(|s| s.kind == "update" && s.package == name && s.goal.ends_with(&format!(" to {v}")))
+                };
+                if let Some((version, url)) = m.and_then(|m| app.updates.available(&m))
+                    && !tried(&version)
+                    && let Err(e) = app.harness.start_update(&name, &version, &url).await
+                {
+                    eprintln!("update {name}: {e:#}");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
     }
 }

@@ -28,6 +28,8 @@ pub struct Manifest {
     pub maintainer: String,
     pub source: Source,
     #[serde(default)]
+    pub update: UpdateSource,
+    #[serde(default)]
     pub license_files: Vec<String>,
     #[serde(default)]
     pub docs: Vec<String>,
@@ -68,6 +70,16 @@ pub struct Manifest {
 pub struct Source {
     pub url: String,
     pub sha256: String,
+}
+
+/// Where to look for new versions. GitHub sources need nothing here.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpdateSource {
+    /// A page that lists versions, and a regular expression whose first group is one.
+    pub url: Option<String>,
+    pub pattern: Option<String>,
+    pub ignore: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -396,6 +408,13 @@ impl Manifest {
         check(m.source.url.starts_with("https://"), "source.url must be an https URL".into());
         check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
         check(!m.test.is_empty(), "at least one test is required".into());
+        check(m.update.url.is_some() == m.update.pattern.is_some(), "update needs both url and pattern".into());
+        check(m.update.url.as_deref().is_none_or(|u| u.starts_with("https://")), "update.url must be an https URL".into());
+        let one_group = |p: &str| Regex::new(p).is_ok_and(|r| r.captures_len() == 2);
+        check(
+            m.update.pattern.as_deref().is_none_or(one_group),
+            "update.pattern must be a regular expression with one group".into(),
+        );
         // These end up in line-based package metadata.
         for (field, v) in [("summary", &m.summary), ("license", &m.license), ("maintainer", &m.maintainer)] {
             check(!v.trim().is_empty(), format!("{field} is required"));

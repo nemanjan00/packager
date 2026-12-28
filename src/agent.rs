@@ -24,6 +24,7 @@ use crate::job::find_packages;
 use crate::manifest::{Capability, FILE, Files, Manifest, NAME, PACKAGE, edit_override, parse_overrides};
 use crate::store::{Recipe, Store};
 use crate::target::{Target, ids, prefer_native, select};
+use crate::updates;
 use crate::util::{clip, lock, random_id, sha256, write_file};
 
 const MAX_STEPS: usize = 80;
@@ -134,8 +135,11 @@ pub struct Event {
 pub struct Session {
     pub id: String,
     pub package: String,
-    /// tune or import
+    /// tune, import or update
     pub kind: String,
+    /// Publish once the draft is saved: set for updates, by the person who asked for one.
+    #[serde(default)]
+    pub publish: bool,
     pub goal: String,
     pub status: Phase,
     pub model: String,
@@ -214,6 +218,7 @@ Then linked libraries and file lists are compared between targets; any differenc
 Manifest fields:
   name, version (quote it if it looks like a number), release (integer), summary (one line), description, section, homepage, license, maintainer
   source: {url, sha256}
+  update: {url, pattern} finds new versions of sources that are not on GitHub: a page and a regular expression with one group. {ignore: true} turns it off
   license_files, docs: paths inside the source tree
   patches: list of file names, applied with patch -p1 before the build; {file: name, only: [scopes]} limits one to some distros
   files: list of {from: file name, to: /usr/... path, executable: true, only: [scopes]}, for things upstream does not ship, such as a desktop entry or icon
@@ -461,25 +466,31 @@ impl Harness {
         if !self.llm.enabled() {
             bail!("the harness has no LLM key: set PACKAGER_LLM_KEY");
         }
+        let id = self.create(package, kind, goal, recipe.clone(), recipe, false)?;
+        self.say(&id, first)
+    }
+
+    fn create(&self, package: &str, kind: &str, goal: &str, base: Recipe, draft: Recipe, publish: bool) -> Result<String> {
         let now = Utc::now();
         let s = Session {
             id: format!("{}-{}", now.format("%Y%m%d-%H%M%S"), random_id(3)),
             package: package.into(),
             kind: kind.into(),
+            publish,
             goal: goal.into(),
             status: Phase::Review,
             model: self.llm.model.clone(),
             created: now,
             tokens: 0,
-            manifest: recipe.manifest.clone(),
-            overrides: recipe.overrides.clone(),
-            original_manifest: recipe.manifest.clone(),
-            original_overrides: recipe.overrides.clone(),
-            files: recipe.files.clone(),
-            base_files: recipe.files.clone(),
-            original_files: recipe.files,
-            base_manifest: recipe.manifest,
-            base_overrides: recipe.overrides,
+            manifest: draft.manifest,
+            overrides: draft.overrides,
+            files: draft.files,
+            original_manifest: base.manifest.clone(),
+            original_overrides: base.overrides.clone(),
+            original_files: base.files.clone(),
+            base_manifest: base.manifest,
+            base_overrides: base.overrides,
+            base_files: base.files,
             builds: vec![],
             summary: String::new(),
             needs_human: String::new(),
@@ -488,8 +499,99 @@ impl Harness {
             messages: vec![message("system", &format!("{PROMPT}\n\nTargets: {}", ids(&self.builds.targets)))],
         };
         let id = s.id.clone();
+        self.save(&s)?;
         lock(&self.sessions).insert(id.clone(), s);
-        self.say(&id, first)
+        Ok(id)
+    }
+
+    /// Moves a package to a new upstream version. The plain version bump is built first, and
+    /// is saved and published if it passes. Only if it breaks does the agent repair it.
+    pub async fn start_update(self: &Arc<Self>, package: &str, version: &str, url: &str) -> Result<Session> {
+        let busy = |s: &Session| s.package == package && s.status == Phase::Running;
+        if lock(&self.sessions).values().any(busy) {
+            bail!("a session for {package} is already running");
+        }
+        let base = self.store.recipe(package)?;
+        let m = Manifest::parse(&base.manifest)?;
+        let source = fetch::get(url, fetch::MAX_SOURCE).await?;
+        let sum = sha256(&source);
+        write_file(&fetch::source_path(&self.builds.cache, &sum), &source, 0o644)?;
+        let draft = Recipe { manifest: updates::bump(&base.manifest, &m, version, url, &sum)?, ..base.clone() };
+        let goal = format!("Update from {} to {version}", m.version);
+        let id = self.create(package, "update", &goal, base, draft, true)?;
+        let cancel = CancellationToken::new();
+        lock(&self.running).insert(id.clone(), cancel.clone());
+        self.edit(&id, |s| {
+            s.status = Phase::Running;
+            s.event("user", "", goal.clone());
+        })?;
+        let this = self.clone();
+        let session = self.get(&id).context("session")?;
+        let previous = m.version.clone();
+        tokio::spawn(async move {
+            let outcome = this.try_update(&id, &cancel).await;
+            lock(&this.running).remove(&id);
+            let end = match outcome {
+                Ok(()) => this.edit(&id, |s| {
+                    s.summary = format!("{goal}. Only the version, the source and what mentions them changed.");
+                    s.status = Phase::Applied;
+                }),
+                Err(e) if cancel.is_cancelled() || !this.llm.enabled() => this.edit(&id, |s| {
+                    s.event("error", "", format!("{e:#}"));
+                    s.needs_human = "The update does not build as it is.".into();
+                    s.status = Phase::Review;
+                }),
+                Err(e) => this.edit(&id, |s| s.status = Phase::Review).and_then(|()| {
+                    let ask = format!(
+                        "Package: {}\nThe draft moves it from {previous} to a new upstream version, and that broke:\n{e:#}\n\nRepair the draft for the new version. Find out what changed upstream: read its changelog and build files with the source tools. Keep the version. If a feature or option was removed upstream, say so in the summary. If upstream added optional features, mention them but do not enable them. Then test on all targets of the native architecture and save.",
+                        this.get(&id).map(|s| s.package).unwrap_or_default()
+                    );
+                    this.say(&id, &ask).map(drop)
+                }),
+            };
+            if let Err(e) = end.and_then(|()| this.publish_saved(&id)) {
+                eprintln!("update {id}: {e:#}");
+            }
+        });
+        Ok(session)
+    }
+
+    async fn try_update(self: &Arc<Self>, id: &str, cancel: &CancellationToken) -> Result<()> {
+        let targets: Vec<String> =
+            self.builds.targets.iter().filter(|t| t.arch == crate::target::native_arch()).map(|t| t.id.clone()).collect();
+        self.edit(id, |s| s.event("call", "run_build", json!({"targets": targets}).to_string()))?;
+        let s = self.get(id).context("session")?;
+        let report = self.run_build(&s, &targets, cancel).await?;
+        self.edit(id, |s| s.event("result", "run_build", report.clone()))?;
+        let s = self.get(id).context("session")?;
+        self.save_draft(&s).map_err(|e| anyhow!("{e:#}\n\n{report}"))
+    }
+
+    /// Builds and publishes a saved update for every target the package is published for.
+    fn publish_saved(&self, id: &str) -> Result<()> {
+        let s = self.get(id).context("session")?;
+        if !(s.publish && s.saved && s.status == Phase::Applied) {
+            return Ok(());
+        }
+        let published = self.builds.published_targets(&s.package);
+        let native = |t: &&Target| t.arch == crate::target::native_arch();
+        let targets: Vec<Target> =
+            self.builds.targets.iter().filter(|t| native(t) || published.contains(&t.id)).cloned().collect();
+        let (recipe, commit) = self.store.recipe_at(&s.package)?;
+        let b = self.builds.start(Request {
+            recipe,
+            commit: Some(commit),
+            targets,
+            reason: s.goal,
+            session: None,
+            publish: true,
+            keep: None,
+        })?;
+        self.edit(id, |s| {
+            // Once is enough, also if the session goes on.
+            s.publish = false;
+            s.event("assistant", "", format!("Saved. Build {} publishes it if every target passes.", b.id));
+        })
     }
 
     /// Adds a user message and wakes the agent.
@@ -531,6 +633,9 @@ impl Harness {
                 eprintln!("session {id}: {e:#}");
             }
             lock(&this.running).remove(&id);
+            if let Err(e) = this.publish_saved(&id) {
+                eprintln!("session {id}: {e:#}");
+            }
         });
         Ok(started)
     }
@@ -861,6 +966,7 @@ fn close_open_calls(messages: &mut Vec<Value>) {
 
 fn commit_message(s: &Session, how: &str) -> String {
     let what = if s.kind == "import" { "import" } else { "tune" };
+    let what = if s.kind == "update" { s.goal.as_str() } else { what };
     format!("{}: {what}, {how}\n\n{}\n\nSession: {}", s.package, s.goal, s.id)
 }
 

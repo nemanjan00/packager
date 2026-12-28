@@ -37,6 +37,8 @@ const api = {
 	getPackage: (name) => get(path("packages", name)),
 	savePackage: (name, base, text) => client.put(path("packages", name), { base, text }),
 
+	updatePackage: (name) => client.post(path("packages", name, "update"), {}),
+	checkUpdates: () => client.post("/updates/check", {}),
 	getHistory: (name) => client.get(path("packages", name, "history")),
 	getCommit: (id) => client.get(path("commits", id)),
 	/** @param {string} content base64 */

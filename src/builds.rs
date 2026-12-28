@@ -512,6 +512,10 @@ impl Builds {
         out
     }
 
+    pub fn published_targets(&self, recipe: &str) -> BTreeSet<String> {
+        self.repo.list().into_values().flatten().filter(|p| p.recipe() == recipe).map(|p| p.target).collect()
+    }
+
     /// What the build recorded about a published package.
     pub fn output(&self, p: &Published) -> Option<Output> {
         let all = lock(&self.all);
