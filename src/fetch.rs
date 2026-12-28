@@ -13,11 +13,12 @@ use reqwest::{Url, redirect};
 
 use crate::manifest::Source;
 use crate::util::{sha256, write_file};
+use crate::vcs;
 
 pub const USER_AGENT: &str = concat!("packager/", env!("CARGO_PKG_VERSION"));
 pub const MAX_SOURCE: usize = 1 << 30;
 
-fn is_public(ip: IpAddr) -> bool {
+pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -57,7 +58,7 @@ impl Resolve for PublicOnly {
 }
 
 /// Literal addresses skip the resolver, so they need their own check, on redirects too.
-fn check_url(u: &Url) -> Result<()> {
+pub fn check_url(u: &Url) -> Result<()> {
     if u.scheme() != "https" {
         bail!("want an https URL, got {u}");
     }
@@ -112,8 +113,25 @@ pub fn source_path(cache: &Path, sha: &str) -> PathBuf {
     cache.join("sources").join(sha)
 }
 
-/// Returns the pinned source, downloading it once, and refuses any other content.
-pub async fn source(cache: &Path, s: &Source) -> Result<PathBuf> {
+/// A source ready to build.
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub path: PathBuf,
+    /// For git sources: the commit, and the version it stands for.
+    pub git: Option<(String, String)>,
+}
+
+/// Returns the source: the tip of a branch, or the pinned download.
+pub async fn source(cache: &Path, s: &Source, commit: Option<&str>) -> Result<Fetched> {
+    if let Some(url) = &s.git {
+        let c = vcs::checkout(cache, url, s.branch.as_deref(), commit.or(s.commit.as_deref())).await?;
+        return Ok(Fetched { path: c.tarball, git: Some((c.commit, c.version)) });
+    }
+    Ok(Fetched { path: pinned(cache, s).await?, git: None })
+}
+
+/// Downloads a file once and refuses any content but the pinned one.
+async fn pinned(cache: &Path, s: &Source) -> Result<PathBuf> {
     let path = source_path(cache, &s.sha256);
     if let Ok(b) = tokio::fs::read(&path).await
         && sha256(&b) == s.sha256

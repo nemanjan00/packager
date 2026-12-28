@@ -12,7 +12,8 @@ use serde::{Deserialize, Deserializer};
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub name: String,
-    #[serde(deserialize_with = "text")]
+    /// Left out for git sources, whose version comes from their history.
+    #[serde(default, deserialize_with = "text")]
     pub version: String,
     #[serde(default = "one")]
     pub release: u32,
@@ -47,6 +48,10 @@ pub struct Manifest {
     /// Parts of the build that go into packages of their own.
     #[serde(default)]
     pub packages: Vec<SubPackage>,
+    /// Packages this one stands in for, like htop for htop-git: it provides them and cannot
+    /// be installed next to them.
+    #[serde(default)]
+    pub instead_of: Vec<String>,
     #[serde(default)]
     pub users: Vec<User>,
     /// Created at install time, for state and logs.
@@ -68,8 +73,18 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub sha256: String,
+    /// Instead of url: a repository, built from the tip of a branch.
+    pub git: Option<String>,
+    pub branch: Option<String>,
+    /// Stay at one commit.
+    pub commit: Option<String>,
+    /// Build and publish by itself whenever the branch has moved.
+    #[serde(default)]
+    pub nightly: bool,
 }
 
 /// Where to look for new versions. GitHub sources need nothing here.
@@ -146,6 +161,8 @@ pub struct SubPackage {
     pub depends: Vec<String>,
     #[serde(default)]
     pub runtime: Runtime,
+    #[serde(default)]
+    pub instead_of: Vec<String>,
     #[serde(default)]
     pub only: Vec<String>,
 }
@@ -361,6 +378,8 @@ macro_rules! re {
 re!(NAME, r"^[a-z0-9][a-z0-9+.-]*$");
 re!(VERSION, r"^[0-9][A-Za-z0-9.+~]*$");
 re!(SHA256, r"^[0-9a-f]{64}$");
+re!(COMMIT, r"^[0-9a-f]{40}$");
+re!(BRANCH, r"^[A-Za-z0-9_][A-Za-z0-9._/-]*$");
 re!(PACKAGE, r"^[A-Za-z0-9][A-Za-z0-9+._-]*$");
 re!(CAPABILITY, r"^(pkgconfig|cmd|header|soname|python|perl)\(([A-Za-z0-9][A-Za-z0-9+._/:-]*)\)$");
 re!(FILE, r"^[A-Za-z0-9][A-Za-z0-9._+-]*$");
@@ -402,11 +421,24 @@ impl Manifest {
             }
         };
         check(NAME.is_match(&m.name), format!("bad name {:?}", m.name));
-        check(VERSION.is_match(&m.version), format!("bad version {:?}", m.version));
         check(m.release > 0, "release must be positive".into());
         check(SECTION.is_match(&m.section), format!("bad section {:?}", m.section));
-        check(m.source.url.starts_with("https://"), "source.url must be an https URL".into());
-        check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
+        if let Some(git) = &m.source.git {
+            check(git.starts_with("https://"), "source.git must be an https URL".into());
+            check(m.version.is_empty(), "leave out version: git sources get theirs from the history".into());
+            check(m.source.url.is_empty() && m.source.sha256.is_empty(), "source has either git or url and sha256".into());
+            check(m.source.branch.as_deref().is_none_or(|b| BRANCH.is_match(b)), "bad branch name".into());
+            check(m.source.commit.as_deref().is_none_or(|c| COMMIT.is_match(c)), "source.commit must be a full commit id".into());
+        } else {
+            check(VERSION.is_match(&m.version), format!("bad version {:?}", m.version));
+            check(m.source.url.starts_with("https://"), "source.url must be an https URL".into());
+            check(SHA256.is_match(&m.source.sha256), "source.sha256 must be 64 hex digits".into());
+            let git_only = m.source.branch.is_some() || m.source.commit.is_some() || m.source.nightly;
+            check(!git_only, "branch, commit and nightly are only for git sources".into());
+        }
+        for n in m.instead_of.iter().chain(m.packages.iter().flat_map(|p| &p.instead_of)) {
+            check(NAME.is_match(n) && *n != m.name, format!("instead_of: bad package name {n:?}"));
+        }
         check(!m.test.is_empty(), "at least one test is required".into());
         check(m.update.url.is_some() == m.update.pattern.is_some(), "update needs both url and pattern".into());
         check(m.update.url.as_deref().is_none_or(|u| u.starts_with("https://")), "update.url must be an https URL".into());
@@ -464,6 +496,14 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// The same recipe with the version its git source has right now.
+    pub fn with_version(mut self, version: &str) -> Self {
+        if self.source.git.is_some() {
+            self.version = version.into();
+        }
+        self
+    }
+
     fn check_system(&self, check: &mut impl FnMut(bool, String)) {
         let plain = |p: &str| !p.split('/').any(|c| c == "." || c == "..");
         let mut names = vec![self.name.as_str()];
@@ -632,6 +672,23 @@ mod tests {
             "packages: [{name: x, summary: s, files: [/usr/bin/x], depends: [y]}]",
         ] {
             assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn git_sources() {
+        let good = "name: x-git\nsummary: s\nlicense: MIT\nmaintainer: a\nsource: {git: https://github.com/a/x, branch: main, nightly: true}\ninstead_of: [x]\nbuild: {system: autotools}\ntest: ['true']\n";
+        let m = Manifest::parse(good).unwrap().with_version("1.0.r2.gabc");
+        assert_eq!(m.version, "1.0.r2.gabc");
+        for (from, to) in [
+            ("https://github.com/a/x", "ssh://github.com/a/x"),
+            ("branch: main", "branch: --upload-pack=id"),
+            ("branch: main", "commit: abc"),
+            ("nightly: true", "url: https://x"),
+            ("instead_of: [x]", "instead_of: [x-git]"),
+            ("name: x-git", "name: x-git\nversion: '1.0'"),
+        ] {
+            assert!(Manifest::parse(&good.replace(from, to)).is_err(), "{to}");
         }
     }
 

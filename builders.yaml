@@ -21,6 +21,7 @@
 #            owners                           mode, owner, group, path
 #            users, tmpfiles                  the stage has sysusers.d or tmpfiles.d/$NAME.conf
 #            siblings                         other packages of the recipe
+#            instead_of                       packages it provides and conflicts with
 #            shlibs                           Debian's shlibs lines for public libraries
 #            scripts/{pre_install,post_install,post_upgrade,pre_remove,post_remove}
 #            hooks                            exists if the package needs any install script
@@ -41,7 +42,7 @@ deb:
   license_dir: /usr/share/doc
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
-    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl && apt-file update
+    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl autoconf automake libtool && apt-file update
     # Newer Ubuntu has coreutils written in Rust, which fail on large inode numbers on 32-bit.
     RUN if apt-cache show coreutils-from-gnu > /dev/null 2>&1; then apt-get install -y --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-; fi
   install: |
@@ -104,8 +105,15 @@ deb:
       join Depends < /tmp/requires
       if has siblings; then
         # Files can move between the packages of a recipe from one version to the next.
-        for f in Breaks Replaces; do sed "s/\$/ (<< $VERSION-$RELEASE)/" /meta/siblings | join $f; done
+        sed "s/\$/ (<< $VERSION-$RELEASE)/" /meta/siblings > /tmp/breaks
+        join Breaks < /tmp/breaks
       fi
+      if has instead_of; then
+        sed "s/\$/ (= $VERSION-$RELEASE)/" /meta/instead_of | join Provides
+        join Conflicts < /meta/instead_of
+        cat /meta/instead_of >> /tmp/breaks
+      fi
+      if [ -s /tmp/breaks ]; then join Replaces < /tmp/breaks; fi
       if has recommends; then cut -f1 /meta/recommends | join Recommends; fi
       if has suggests; then cut -f1 /meta/suggests | join Suggests; fi
       [ -z "$HOMEPAGE" ] || printf 'Homepage: %s\n' "$HOMEPAGE"
@@ -214,7 +222,7 @@ rpm:
   format: rpm
   license_dir: /usr/share/licenses
   base: |
-    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build systemd-rpm-macros python3-packaging perl-interpreter createrepo_c file diffutils findutils tar gzip xz bzip2 patch
+    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build systemd-rpm-macros python3-packaging perl-interpreter autoconf automake libtool createrepo_c file diffutils findutils tar gzip xz bzip2 patch
   install: |
     dnf install -y --setopt=install_weak_deps=False "$@"
   resolve: |
@@ -256,6 +264,10 @@ rpm:
       [ -z "$HOMEPAGE" ] || printf 'URL: %s\n' "$(esc "$HOMEPAGE")"
       echo 'AutoReq: no' # we scanned already; provides are still generated
       list requires Requires; list recommends Recommends; list suggests Suggests
+      if has instead_of; then
+        sed "s/^/Provides: /;s/\$/ = $VERSION-$RELEASE/" /meta/instead_of
+        sed 's/^/Conflicts: /' /meta/instead_of
+      fi
       if has services; then echo '%{?systemd_ordering}'; fi
       if has tmpfiles; then echo 'Requires(post): /usr/bin/systemd-tmpfiles'; fi
       printf '%%description\n%s\n' "$(esc "${DESCRIPTION:-$SUMMARY}")"
@@ -379,6 +391,7 @@ pacman:
       printf 'size = %s\narch = %s\nlicense = %s\n' "$size" "$MACHINE" "$LICENSE"
       if [ -d etc ]; then find etc -type f -printf 'backup = %p\n'; fi
       if has requires; then cut -f1 /meta/requires | sed 's/^/depend = /'; fi
+      if has instead_of; then sed "s/^/provides = /;s/\$/=$VERSION/" /meta/instead_of; sed 's/^/conflict = /' /meta/instead_of; fi
       for f in recommends suggests; do
         if has $f; then sed 's/\t$//;s/\t/: /;s/^/optdepend = /' /meta/$f; fi
       done

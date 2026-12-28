@@ -18,6 +18,7 @@ mod store;
 mod target;
 mod updates;
 mod util;
+mod vcs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -137,7 +138,12 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     manifest.check_files(&files, &all.iter().flat_map(|t| t.scopes()).collect::<Vec<_>>())?;
     let targets = select(all, &a.targets, &a.arch)?;
     let work = PathBuf::from(".packager");
-    let source = fetch::source(&work, &manifest.source).await?;
+    let source = fetch::source(&work, &manifest.source, None).await?;
+    let manifest = match &source.git {
+        Some((_, version)) => Arc::new(manifest::Manifest::clone(&manifest).with_version(version)),
+        None => manifest,
+    };
+    let source = source.path;
     let cancel = CancellationToken::new();
     let on_signal = cancel.clone();
     tokio::spawn(async move {
@@ -303,22 +309,49 @@ async fn watch_updates(app: Arc<server::App>, hours: u64, start: bool) {
             if let Err(e) = app.look_for_updates().await {
                 eprintln!("updates: {e:#}");
             }
-            for name in app.store.names().unwrap_or_default().into_iter().filter(|_| start) {
+            for name in app.store.names().unwrap_or_default() {
                 let m = app.store.manifest(&name).ok().flatten().and_then(|t| manifest::Manifest::parse(&t).ok());
-                let tried = |v: &str| {
-                    app.harness
-                        .list()
-                        .iter()
-                        .any(|s| s.kind == "update" && s.package == name && s.goal.ends_with(&format!(" to {v}")))
-                };
-                if let Some((version, url)) = m.and_then(|m| app.updates.available(&m))
-                    && !tried(&version)
-                    && let Err(e) = app.harness.start_update(&name, &version, &url).await
-                {
+                let Some(m) = m else { continue };
+                if let Err(e) = follow(&app, &m, start).await {
                     eprintln!("update {name}: {e:#}");
                 }
             }
         }
         tokio::time::sleep(Duration::from_secs(600)).await;
     }
+}
+
+/// Does what a recipe allows without a person: nightly builds of git sources, and updates
+/// where those are switched on. Everything is tried once per version.
+async fn follow(app: &Arc<server::App>, m: &manifest::Manifest, auto_update: bool) -> Result<()> {
+    let head = app.updates.get(&m.name).and_then(|f| f.latest);
+    if m.source.nightly
+        && let Some(head) = head
+    {
+        let built = |b: &builds::Build| b.session.is_none() && b.source_commit.as_deref() == Some(&head);
+        if !app.builds.list(Some(&m.name)).iter().any(built) {
+            let published = app.builds.published_targets(&m.name);
+            let wanted = |t: &&Target| t.arch == native_arch() || published.contains(&t.id);
+            let (recipe, commit) = app.store.recipe_at(&m.name)?;
+            app.builds.start(builds::Request {
+                recipe,
+                commit: Some(commit),
+                source_commit: Some(head),
+                targets: app.targets.iter().filter(wanted).cloned().collect(),
+                reason: "nightly".into(),
+                session: None,
+                publish: true,
+                keep: None,
+            })?;
+        }
+        return Ok(());
+    }
+    if let Some(to) = app.newer(m).filter(|_| auto_update) {
+        let goal = format!(" to {}", to.label());
+        let tried = app.harness.list().iter().any(|s| s.kind == "update" && s.package == m.name && s.goal.ends_with(&goal));
+        if !tried {
+            app.harness.start_update(&m.name, &to).await?;
+        }
+    }
+    Ok(())
 }

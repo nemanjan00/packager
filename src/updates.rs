@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::fetch;
 use crate::manifest::{Manifest, VERSION};
 use crate::util::{lock, write_file};
+use crate::vcs;
 
 /// What the last look upstream found.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -22,6 +23,22 @@ pub struct Found {
     pub url: Option<String>,
     pub error: Option<String>,
     pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Move {
+    Release { version: String, url: String },
+    Commit(String),
+}
+
+impl Move {
+    /// The version, or enough of the commit to recognise it.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Release { version, .. } => version.clone(),
+            Self::Commit(c) => c[..7].into(),
+        }
+    }
 }
 
 pub struct Updates {
@@ -39,11 +56,15 @@ impl Updates {
         lock(&self.found).get(name).cloned()
     }
 
-    /// The release a recipe could move to, if there is one.
-    pub fn available(&self, m: &Manifest) -> Option<(String, String)> {
+    /// What a recipe could move to, if anything. For git sources that depends on the commit
+    /// that is published.
+    pub fn available(&self, m: &Manifest, published: Option<&str>) -> Option<Move> {
         let f = self.get(&m.name)?;
-        let (latest, url) = (f.latest?, f.url?);
-        (compare(&latest, &m.version) == Ordering::Greater).then_some((latest, url))
+        let latest = f.latest?;
+        if m.source.git.is_some() {
+            return (published? != latest && m.source.commit.is_none()).then_some(Move::Commit(latest));
+        }
+        (compare(&latest, &m.version) == Ordering::Greater).then_some(Move::Release { version: latest, url: f.url? })
     }
 
     pub async fn check(&self, m: &Manifest) -> Result<()> {
@@ -56,6 +77,11 @@ impl Updates {
         let mut all = lock(&self.found);
         all.insert(m.name.clone(), f);
         write_file(&self.file, &serde_json::to_vec_pretty(&*all)?, 0o644)
+    }
+
+    /// Forgets packages that are gone, whose old check would otherwise always look overdue.
+    pub fn keep(&self, names: &[String]) {
+        lock(&self.found).retain(|n, _| names.contains(n));
     }
 
     pub fn last_check(&self) -> Option<DateTime<Utc>> {
@@ -73,6 +99,10 @@ static UNSTABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(alpha|beta
 async fn newest(m: &Manifest) -> Result<Option<(String, String)>> {
     if m.update.ignore {
         return Ok(None);
+    }
+    if let Some(git) = &m.source.git {
+        let id = vcs::head(git, m.source.branch.as_deref()).await?;
+        return Ok(Some((id, git.clone())));
     }
     let moved = |v: &str| m.source.url.replace(&m.version, v);
     if !m.source.url.contains(&m.version) {

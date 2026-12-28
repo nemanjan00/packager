@@ -193,6 +193,15 @@ the new version and builds it, also as an upgrade of what is published. If that 
 saved and published. If it breaks, the agent gets the logs, reads what changed upstream and
 repairs the recipe, and it is published once everything passes.
 
+Recipes can also follow development, like the AUR's `-git` packages:
+
+    name: htop-git                      # no version: it becomes 3.5.3.r45.gabc1234
+    source: {git: "https://github.com/htop-dev/htop", branch: main, nightly: true}
+    instead_of: [htop]                  # provides htop and cannot be installed next to it
+
+Every target of a build uses the same commit. With `nightly: true` the service builds and
+publishes by itself whenever the branch has moved, without the agent.
+
 `PACKAGER_AUTO_UPDATE=true` starts updates without the click. The agent then works unattended,
 which not every LLM plan allows; Kimi's coding plan does not.
 
@@ -209,6 +218,7 @@ without it every user has to trust a new key.
 
 ## Limits
 
+- Git sources are fetched over https only, without submodules.
 - Packages are only made for the distros in `builders.yaml`. The official Arch image is amd64
   only; Fedora has no 32-bit images.
 - 32-bit ARM and arm64 run under emulation on an amd64 machine, which is slow.

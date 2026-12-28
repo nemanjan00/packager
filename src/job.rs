@@ -563,6 +563,7 @@ exit $rc"##;
         let mut args = Vec::new();
         match &m.build {
             BuildSteps::Autotools { configure } => {
+                script += "if [ ! -e configure ] && [ -e configure.ac ]; then autoreconf -fi; fi\n";
                 script += r#"./configure --prefix=/usr --libdir="$LIBDIR" --sysconfdir=/etc --localstatedir=/var --mandir=/usr/share/man "$@" 2>&1 | tee /tmp/configure.out
 if grep 'unrecognized options' /tmp/configure.out; then echo 'configure ignored an option'; exit 1; fi
 make -j"$JOBS"
@@ -642,6 +643,8 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
         write("recommends", lines(recommends))?;
         write("suggests", lines(suggests))?;
         write("siblings", part.siblings.iter().map(|n| format!("{n}\n")).collect())?;
+        let instead_of = part.sub.map_or(&m.instead_of, |s| &s.instead_of);
+        write("instead_of", instead_of.iter().map(|n| format!("{n}\n")).collect())?;
         let units = m.services.iter().filter(|s| part.has(&format!("/usr/lib/systemd/system/{}", s.unit)));
         let services: String = units.map(|s| format!("{}\t{}\t{}\n", s.unit, s.enable.name(), u8::from(s.restart))).collect();
         let owned = m.permissions.iter().filter(|p| part.has(&p.path));

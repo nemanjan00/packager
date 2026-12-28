@@ -21,7 +21,20 @@ The limits the README once listed are gone: services, users, directories, instal
 setuid files, split packages, script dependencies, 32-bit targets and building on our own
 packages. `test/recipes/` holds two demo recipes that use all of it.
 
+They pass on all 13 targets (`test/system.sh`), emulated ones included, and behave under a real
+systemd on Debian 13, Fedora 45 and Arch (`test/lifecycle.sh`). QEMU here ignores setuid bits
+(binfmt without the C flag), so tests can skip such checks with `$EMULATED`.
+
+Updates (`src/updates.rs`): htop 3.4.1 with two configure flags that upstream has since removed
+was updated to 3.5.3. The plain version bump failed, the agent found the removal in the
+ChangeLog, dropped the flags, and the result was published for 7 releases.
+
+Git sources (`src/vcs.rs`), like `-git` in the AUR: htop-git was published for 7 releases,
+replaces htop from the signed repositories (`test/instead.sh`), and a nightly build started by
+itself when the branch was ahead of what was published.
+
 ## Ideas, not started
+- Submodules for git sources.
 - Import 20 varied packages and count how many need a person: the number that decides whether
   this is a product.
 - Native arm64 builder through a second Docker host.
@@ -53,7 +66,8 @@ packages. `test/recipes/` holds two demo recipes that use all of it.
   Tools: read/write draft manifest and overrides, find package for a capability,
   list and read source files, start build, wait for build, read/grep logs.
 - The agent edits a DRAFT. It may save it only after exactly that draft passed on every
-  native target; otherwise a person applies it. Publishing always takes a person. Changes
+  native target; otherwise a person applies it. Publishing takes a person, who may give
+  that consent up front: by clicking Update, with `nightly: true` or with PACKAGER_AUTO_UPDATE. Changes
   to tests, source or comparison rules are highlighted. Logs and imported recipes are untrusted data.
 - Provider: Kimi Code. Base URL `https://api.kimi.ai/coding/v1` (OpenAI protocol) or
   `https://api.kimi.ai/coding/` (Anthropic protocol), model `k3.2-flash` or `k3.1-pro`.

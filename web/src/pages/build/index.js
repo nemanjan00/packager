@@ -89,6 +89,7 @@ const Panel = (data, view, clock) => {
 			Property("Started", () => relTime(build().created)),
 			Property("Took", () => took({ started: build().created, finished: build().finished }, clock.now)),
 			when(() => build().commit, (commit) => Property("Recipe", Chip(Icons.GitCommitHorizontal({ class: "size-3" }), commit.slice(0, 8)))),
+			when(() => build().source_commit, (commit) => Property("Commit", Chip(Icons.GitCommitHorizontal({ class: "size-3" }), commit.slice(0, 8)))),
 			when(() => build().session, (session) => Property("Draft of", el("a", { class: "text-link hover:underline", href: "/admin/tuning/" + session }, "a tuning session")))),
 		el("section", { class: "flex flex-col px-2 py-3" },
 			el("h2", { class: "flex justify-between px-2 pb-1 text-xs font-medium text-fg-tertiary" }, "Targets",

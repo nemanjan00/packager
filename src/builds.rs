@@ -78,9 +78,17 @@ pub struct Build {
     /// Commit of the recipe, unless it is a draft.
     #[serde(default)]
     pub commit: Option<String>,
+    /// Commit of the software itself, for git sources.
+    #[serde(default)]
+    pub source_commit: Option<String>,
 }
 
 impl Build {
+    /// The recipe as it was built, with the version of its git source.
+    pub fn parsed(&self) -> Result<Manifest> {
+        Ok(Manifest::parse(&self.manifest)?.with_version(&self.version))
+    }
+
     pub fn recipe(&self) -> Recipe {
         Recipe { manifest: self.manifest.clone(), overrides: self.overrides.clone(), files: self.files.clone() }
     }
@@ -89,6 +97,8 @@ impl Build {
 pub struct Request {
     pub recipe: Recipe,
     pub commit: Option<String>,
+    /// Build this commit of a git source instead of the newest.
+    pub source_commit: Option<String>,
     pub targets: Vec<Target>,
     pub reason: String,
     pub session: Option<String>,
@@ -267,6 +277,7 @@ impl Builds {
             overrides: r.recipe.overrides,
             files: r.recipe.files,
             commit: r.commit,
+            source_commit: r.source_commit,
         };
         self.save(&b)?;
         lock(&self.all).insert(id.clone(), b.clone());
@@ -303,8 +314,9 @@ impl Builds {
         cancel: CancellationToken,
     ) -> (Status, Option<String>) {
         self.update(id, |b| b.status = Status::Running);
+        let pinned = self.get(id).and_then(|b| b.source_commit);
         let source = tokio::select! {
-            r = fetch::source(&self.cache, &manifest.source) => r,
+            r = fetch::source(&self.cache, &manifest.source, pinned.as_deref()) => r,
             _ = cancel.cancelled() => Err(anyhow!("canceled")),
         };
         let source = match source {
@@ -321,6 +333,20 @@ impl Builds {
                 return (status, Some(msg));
             }
         };
+        let mut manifest = manifest;
+        if let Some((commit, version)) = &source.git {
+            manifest = Arc::new(Manifest::clone(&manifest).with_version(version));
+            self.update(id, |b| {
+                b.version = version.clone();
+                b.source_commit = Some(commit.clone());
+                for s in b.targets.iter_mut().filter(|s| !s.status.done()) {
+                    if let Some(t) = targets.iter().find(|t| t.id == s.id) {
+                        s.rebuild = self.repo.next_rebuild(t, &manifest);
+                    }
+                }
+            });
+        }
+        let source = source.path;
         let kept: Vec<String> = self
             .get(id)
             .map(|b| b.targets.into_iter().filter(|t| t.status == Status::Passed).map(|t| t.id).collect())
@@ -455,7 +481,7 @@ impl Builds {
         if b.published_at.is_some() {
             bail!("already published");
         }
-        let m = Manifest::parse(&b.manifest)?;
+        let m = b.parsed()?;
         let now = Utc::now();
         let mut add = Vec::new();
         for s in &b.targets {
@@ -512,6 +538,12 @@ impl Builds {
         out
     }
 
+    /// The commit of a git source that is published now.
+    pub fn published_commit(&self, recipe: &str) -> Option<String> {
+        let latest = self.repo.list().into_values().flatten().filter(|p| p.recipe() == recipe).max_by_key(|p| p.published_at)?;
+        self.get(&latest.build)?.source_commit
+    }
+
     pub fn published_targets(&self, recipe: &str) -> BTreeSet<String> {
         self.repo.list().into_values().flatten().filter(|p| p.recipe() == recipe).map(|p| p.target).collect()
     }
@@ -557,6 +589,7 @@ impl Builds {
             self.start(Request {
                 recipe: b.recipe(),
                 commit: b.commit,
+                source_commit: b.source_commit,
                 targets,
                 reason: "the published package stopped working".into(),
                 session: None,
@@ -573,7 +606,7 @@ impl Builds {
         let files: Vec<PathBuf> = packages.iter().map(|p| self.repo.live().join(&t.release).join(&p.file)).collect();
         let own = packages.iter().filter_map(|p| self.output(p)).flat_map(|o| o.own).collect();
         let job = Job {
-            manifest: Arc::new(Manifest::parse(&b.manifest)?),
+            manifest: Arc::new(b.parsed()?),
             overrides: Default::default(),
             files: Default::default(),
             own: Arc::new(self.own_packages(t, &b.package)),

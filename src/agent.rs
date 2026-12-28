@@ -24,7 +24,7 @@ use crate::job::find_packages;
 use crate::manifest::{Capability, FILE, Files, Manifest, NAME, PACKAGE, edit_override, parse_overrides};
 use crate::store::{Recipe, Store};
 use crate::target::{Target, ids, prefer_native, select};
-use crate::updates;
+use crate::updates::{self, Move};
 use crate::util::{clip, lock, random_id, sha256, write_file};
 
 const MAX_STEPS: usize = 80;
@@ -217,7 +217,8 @@ Then linked libraries and file lists are compared between targets; any differenc
 
 Manifest fields:
   name, version (quote it if it looks like a number), release (integer), summary (one line), description, section, homepage, license, maintainer
-  source: {url, sha256}
+  source: {url, sha256}, or for packages that follow development {git: https URL, branch, commit, nightly: true}. Leave out version for git: it comes from the last tag, like 1.2.r45.gabc1234
+  instead_of: [names] of packages this one provides and conflicts with, like [htop] for htop-git
   update: {url, pattern} finds new versions of sources that are not on GitHub: a page and a regular expression with one group. {ignore: true} turns it off
   license_files, docs: paths inside the source tree
   patches: list of file names, applied with patch -p1 before the build; {file: name, only: [scopes]} limits one to some distros
@@ -230,7 +231,7 @@ Manifest fields:
   packages: list of {name, names: {debian: other-name}, summary, description, files: [patterns], only: [scopes], depends: [other package of this recipe], runtime}
     Splits files out of the main package. Patterns match whole paths; $LIBDIR and $PYTHON stand for each distro's directories and * also matches /. Dependencies between the packages are found automatically
   build_requires: capabilities only: pkgconfig(x), cmd(x), header(x.h), python(x), perl(X::Y). Never distro package names
-  build: {system: autotools, configure: [flags]} or {system: script, script: "shell"}
+  build: {system: autotools, configure: [flags]} (runs autoreconf first if there is no configure script) or {system: script, script: "shell"}
     A script starts in the unpacked source. DESTDIR, LIBDIR, JOBS, NAME, VERSION and compiler flags are set. It must install into $DESTDIR with prefix /usr.
   runtime: {requires, recommends, suggests, ignore}: lists of {needs: capability or [alternatives], for: reason}
     Only for what scanning cannot see: dlopen'd libraries as soname(libx.so.1), commands as cmd(x), and so on. Interpreters, Python requirements and Perl modules are found automatically; ignore lists the ones that are not really needed
@@ -451,8 +452,14 @@ impl Harness {
         if self.store.manifest(name)?.is_some() {
             bail!("{name} already exists, tune it instead");
         }
+        let source = match name.strip_suffix("-git") {
+            Some(plain) => format!(
+                "It follows development: use a git source with the upstream repository and its main branch, no version, and instead_of: [{plain}]. The version changes with every commit, so tests must not contain one. Submodules are not fetched: use the libraries of the distro. Files that releases ship generated, like man pages, may need extra build tools or have to be left out."
+            ),
+            None => "Use the latest stable upstream release tarball; fetch_source gives its sha256.".into(),
+        };
         let mut first = format!(
-            "Create a new manifest for the package {name}.\nStart from get_recipe. Use the latest stable upstream release tarball; fetch_source gives its sha256. Read the source for optional features, dlopen and external commands. Write meaningful tests, then build.\nMaintainer: {}",
+            "Create a new manifest for the package {name}.\nStart from get_recipe. {source} Read the source for optional features, dlopen and external commands. Write meaningful tests, then build.\nMaintainer: {}",
             self.maintainer
         );
         if !notes.trim().is_empty() {
@@ -506,18 +513,24 @@ impl Harness {
 
     /// Moves a package to a new upstream version. The plain version bump is built first, and
     /// is saved and published if it passes. Only if it breaks does the agent repair it.
-    pub async fn start_update(self: &Arc<Self>, package: &str, version: &str, url: &str) -> Result<Session> {
+    pub async fn start_update(self: &Arc<Self>, package: &str, to: &Move) -> Result<Session> {
         let busy = |s: &Session| s.package == package && s.status == Phase::Running;
         if lock(&self.sessions).values().any(busy) {
             bail!("a session for {package} is already running");
         }
         let base = self.store.recipe(package)?;
         let m = Manifest::parse(&base.manifest)?;
-        let source = fetch::get(url, fetch::MAX_SOURCE).await?;
-        let sum = sha256(&source);
-        write_file(&fetch::source_path(&self.builds.cache, &sum), &source, 0o644)?;
-        let draft = Recipe { manifest: updates::bump(&base.manifest, &m, version, url, &sum)?, ..base.clone() };
-        let goal = format!("Update from {} to {version}", m.version);
+        let (draft, goal) = match to {
+            Move::Release { version, url } => {
+                let source = fetch::get(url, fetch::MAX_SOURCE).await?;
+                let sum = sha256(&source);
+                write_file(&fetch::source_path(&self.builds.cache, &sum), &source, 0o644)?;
+                let manifest = updates::bump(&base.manifest, &m, version, url, &sum)?;
+                (Recipe { manifest, ..base.clone() }, format!("Update from {} to {version}", m.version))
+            }
+            // The recipe follows the branch by itself; what needs proving is that it still builds.
+            Move::Commit(_) => (base.clone(), format!("Update to {}", to.label())),
+        };
         let id = self.create(package, "update", &goal, base, draft, true)?;
         let cancel = CancellationToken::new();
         lock(&self.running).insert(id.clone(), cancel.clone());
@@ -527,7 +540,7 @@ impl Harness {
         })?;
         let this = self.clone();
         let session = self.get(&id).context("session")?;
-        let previous = m.version.clone();
+        let previous = if m.version.is_empty() { "an earlier commit".to_string() } else { m.version.clone() };
         tokio::spawn(async move {
             let outcome = this.try_update(&id, &cancel).await;
             lock(&this.running).remove(&id);
@@ -581,6 +594,7 @@ impl Harness {
         let b = self.builds.start(Request {
             recipe,
             commit: Some(commit),
+            source_commit: None,
             targets,
             reason: s.goal,
             session: None,
@@ -882,7 +896,7 @@ impl Harness {
     /// Runs a read-only script in the unpacked source, in a container without network.
     async fn in_source(&self, s: &Session, script: &str, args: Vec<String>, cancel: &CancellationToken) -> Result<String> {
         let m = Manifest::parse(&s.manifest).context("write a draft with a valid source first")?;
-        let source = fetch::source(&self.builds.cache, &m.source).await?;
+        let source = fetch::source(&self.builds.cache, &m.source, None).await?.path;
         let t = prefer_native(self.builds.targets.iter()).context("no targets")?;
         let docker = Docker::quiet(cancel);
         let (_, base) = docker.toolchain(&self.builds.cache, t).await?;
@@ -907,6 +921,7 @@ impl Harness {
         let b = self.builds.start(Request {
             recipe: s.draft(),
             commit: None,
+            source_commit: None,
             targets: select(&self.builds.targets, targets, &[])?,
             reason: "tuning draft".into(),
             session: Some(s.id.clone()),

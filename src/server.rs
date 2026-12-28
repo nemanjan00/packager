@@ -31,7 +31,7 @@ use crate::repo::{Published, Repo};
 use crate::sign::Signer;
 use crate::store::{Conflict, Store};
 use crate::target::{Target, native_arch, prefer_native, select};
-use crate::updates::{Found, Updates};
+use crate::updates::{Found, Move, Updates};
 use crate::util::{push_new, sha256};
 
 pub struct App {
@@ -89,13 +89,20 @@ impl App {
         sha256(format!("cookie:{}", self.token).as_bytes())
     }
 
+    pub fn newer(&self, m: &Manifest) -> Option<Move> {
+        self.updates.available(m, self.builds.published_commit(&m.name).as_deref())
+    }
+
     /// Looks upstream for every package.
     pub async fn look_for_updates(&self) -> anyhow::Result<()> {
+        let mut checked = Vec::new();
         for name in self.store.names()? {
             if let Some(m) = self.store.manifest(&name)?.and_then(|t| Manifest::parse(&t).ok()) {
                 self.updates.check(&m).await?;
+                checked.push(name);
             }
         }
+        self.updates.keep(&checked);
         Ok(())
     }
 
@@ -256,9 +263,11 @@ fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
     let mut published: Vec<Published> = app.repo.list().into_values().flatten().filter(|p| p.recipe() == name).collect();
     published.sort_by(|a, b| (&a.target, &a.package).cmp(&(&b.target, &b.package)));
     let m = parsed.as_ref().ok();
+    // A git source has no version until it is built.
+    let built = app.builds.list(Some(name)).into_iter().map(|b| b.version).find(|v| !v.is_empty());
     Ok(PackageView {
         name: name.into(),
-        version: m.map(|m| m.version.clone()).unwrap_or_default(),
+        version: m.map(|m| m.version.clone()).filter(|v| !v.is_empty()).or(built).unwrap_or_default(),
         release: m.map_or(0, |m| m.release),
         summary: m.map(|m| m.summary.clone()).unwrap_or_default(),
         homepage: m.map(|m| m.homepage.clone()).unwrap_or_default(),
@@ -268,7 +277,7 @@ fn package_view(app: &App, name: &str) -> Result<PackageView, ApiError> {
         manifest,
         files: app.store.files(name)?,
         update: app.updates.get(name),
-        newer: m.and_then(|m| app.updates.available(m)).map(|(v, _)| v),
+        newer: m.and_then(|m| app.newer(m)).map(|v| v.label()),
         license: m.map(|m| m.license.clone()).unwrap_or_default(),
         makes: json!({
             "packages": m.map(|m| m.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
@@ -325,8 +334,8 @@ async fn delete_file(State(app): S, Path((name, file)): Path<(String, String)>) 
 
 async fn update_package(State(app): S, Path(name): Path<String>) -> Api {
     let m = Manifest::parse(&app.store.manifest(&name)?.ok_or_else(|| not_found("package"))?)?;
-    let (version, url) = app.updates.available(&m).ok_or_else(|| anyhow!("{name} is up to date"))?;
-    Ok(Json(json!(app.harness.start_update(&name, &version, &url).await?)))
+    let to = app.newer(&m).ok_or_else(|| anyhow!("{name} is up to date"))?;
+    Ok(Json(json!(app.harness.start_update(&name, &to).await?)))
 }
 
 async fn check_updates(State(app): S) -> Api {
@@ -422,6 +431,7 @@ async fn start_build(State(app): S, Json(q): Json<StartBuild>) -> Api<Build> {
     Ok(Json(app.builds.start(BuildRequest {
         recipe,
         commit: Some(commit),
+        source_commit: None,
         targets: select(&app.targets, &q.targets, &[])?,
         reason: "started by hand".into(),
         session: None,
@@ -460,6 +470,8 @@ async fn rerun(State(app): S, Path(id): Path<String>, Json(q): Json<Rerun>) -> A
     Ok(Json(app.builds.start(BuildRequest {
         recipe,
         commit,
+        // Kept targets were built from this commit, so the others have to be too.
+        source_commit: keep.as_ref().and_then(|k| k.source_commit.clone()),
         targets: select(&app.targets, &names, &[])?,
         reason: format!("rerun of {}", b.id),
         session: b.session,
@@ -591,7 +603,7 @@ fn catalog_entry(app: &App, name: &str) -> Option<Value> {
     let published = app.repo.list();
     let of_package = |release: &str| published.get(release).into_iter().flatten().filter(|p| p.recipe() == name);
     let latest = published.values().flatten().filter(|p| p.recipe() == name).max_by_key(|p| p.published_at)?;
-    let m = Manifest::parse(&app.builds.get(&latest.build)?.manifest).ok()?;
+    let m = app.builds.get(&latest.build)?.parsed().ok()?;
     let mut releases: Vec<Value> = Vec::new();
     let mut distros: Vec<String> = Vec::new();
     for t in app.targets.iter() {
