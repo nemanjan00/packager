@@ -1,0 +1,11 @@
+{
+	"mcpServers": {
+		"qrp-shadcdn": {
+			"command": "npx",
+			"args": [
+				"-y",
+				"@nemanjan00/qrp-shadcdn-mcp"
+			]
+		}
+	}
+}

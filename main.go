@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -27,7 +26,10 @@ func main() {
 
 func cli(ctx context.Context, args []string) error {
 	fl := flag.NewFlagSet("packager", flag.ExitOnError)
-	only := fl.String("targets", "", "comma-separated targets (default: all of "+targetIDs()+")")
+	only := fl.String("targets", "", "comma-separated distros, releases or targets: debian, debian-13, debian-13-arm64 (default all)")
+	arches := fl.String("arch", runtime.GOARCH, "comma-separated architectures; foreign ones run under QEMU")
+	builders := fl.String("builders", "", "builder definitions (default: built-in builders.yaml)")
+	list := fl.Bool("list", false, "list all known targets")
 	overrides := fl.String("overrides", "overrides.yaml", "shared overrides file")
 	fix := fl.Int("fix", 0, "let the agent patch the recipe and retry up to N times")
 	cpus := fl.Int("cpus", runtime.NumCPU(), "CPUs to share between the parallel builds")
@@ -36,11 +38,21 @@ func cli(ctx context.Context, args []string) error {
 		fl.PrintDefaults()
 	}
 	fl.Parse(args)
+	ts, err := loadBuilders(*builders)
+	if err != nil {
+		return err
+	}
+	if *list {
+		for _, t := range ts {
+			fmt.Println(t.ID)
+		}
+		return nil
+	}
 	if fl.NArg() != 1 {
 		fl.Usage()
 		return errors.New("want exactly one manifest")
 	}
-	sel, err := selectTargets(*only)
+	sel, err := selectTargets(ts, *only, *arches)
 	if err != nil {
 		return err
 	}
@@ -51,7 +63,7 @@ func cli(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Printf("\n%v\n\nasking the agent (attempt %d/%d)\n", err, attempt+1, *fix)
-		p, perr := proposePatch(ctx, fl.Arg(0), *overrides, fails)
+		p, perr := proposePatch(ctx, fl.Arg(0), *overrides, ts, fails)
 		if perr != nil {
 			return errors.Join(err, perr)
 		}
@@ -59,7 +71,7 @@ func cli(ctx context.Context, args []string) error {
 		if p.NeedsHuman != "" {
 			return fmt.Errorf("%w\nneeds a human: %s", err, p.NeedsHuman)
 		}
-		if perr := p.validate(m); perr != nil {
+		if perr := p.validate(m, ts); perr != nil {
 			return fmt.Errorf("%w\nrejected agent patch: %w", err, perr)
 		}
 		if perr := p.apply(fl.Arg(0), *overrides); perr != nil {
@@ -72,21 +84,6 @@ func cli(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("applied: requires %v, overrides %v\n\n", p.AddBuildRequires, p.Overrides)
 	}
-}
-
-func selectTargets(only string) ([]Target, error) {
-	if only == "" {
-		return targets, nil
-	}
-	var sel []Target
-	for _, id := range strings.Split(only, ",") {
-		i := slices.IndexFunc(targets, func(t Target) bool { return t.ID == id })
-		if i < 0 {
-			return nil, fmt.Errorf("unknown target %q, have %s", id, targetIDs())
-		}
-		sel = append(sel, targets[i])
-	}
-	return sel, nil
 }
 
 func buildAll(ctx context.Context, manifestPath, overridesPath string, sel []Target, cpus int, done map[string]*Result) (*Manifest, []*StageError, error) {
@@ -110,7 +107,7 @@ func buildAll(ctx context.Context, manifestPath, overridesPath string, sel []Tar
 	var wg sync.WaitGroup
 	for i, t := range sel {
 		if r := done[t.ID]; r != nil {
-			fmt.Printf("%-13s unchanged, keeping %s\n", t.ID, r.Package)
+			fmt.Printf("%-19s unchanged, keeping %s\n", t.ID, r.Package)
 			results[i] = r
 			continue
 		}

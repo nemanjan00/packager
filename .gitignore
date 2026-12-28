@@ -1,3 +1,6 @@
 .packager/
 dist/
 /packager
+.env
+/data/
+node_modules/

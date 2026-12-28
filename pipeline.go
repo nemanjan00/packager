@@ -57,6 +57,8 @@ type Result struct {
 	Package     string              `json:"package"`
 	BuildDeps   map[string]string   `json:"build_deps"`
 	RuntimeDeps []string            `json:"runtime_deps"`
+	Recommends  []string            `json:"recommends,omitempty"`
+	Suggests    []string            `json:"suggests,omitempty"`
 	Needed      map[string][]string `json:"needed"` // ELF file -> sonames
 	Files       []string            `json:"files"`  // LIBDIR normalised
 }
@@ -74,7 +76,7 @@ func (j *job) logPath(stage string) string {
 	return filepath.Join(workDir, "logs", j.m.Name, j.t.ID+"."+stage+".log")
 }
 
-func (j *job) release() string { return fmt.Sprintf("%d%s", j.m.Release, j.t.ReleaseSuffix) }
+func (j *job) release() string { return fmt.Sprintf("%d%s", j.m.Release, j.t.Suffix) }
 
 // docker runs one docker command, sending stdout to the caller and everything to the stage log.
 func (j *job) docker(ctx context.Context, stage, stdin string, args ...string) (string, error) {
@@ -118,7 +120,7 @@ func (j *job) fail(stage, format string, a ...any) error {
 
 // run executes a script in a throwaway container; args become "$@".
 func (j *job) run(ctx context.Context, stage, image, script string, opts, args []string) (string, error) {
-	a := []string{"run", "--rm", "--label", label, "--cpus", fmt.Sprint(j.cpus)}
+	a := []string{"run", "--rm", "--label", label, "--platform", "linux/" + j.t.Arch, "--cpus", fmt.Sprint(j.cpus)}
 	a = append(a, opts...)
 	a = append(a, image, "bash", "-euo", "pipefail", "-c", script, "packager")
 	return j.docker(ctx, stage, "", append(a, args...)...)
@@ -130,26 +132,41 @@ func (j *job) image(ctx context.Context, stage, dockerfile string) (string, erro
 	if exec.CommandContext(ctx, "docker", "image", "inspect", tag).Run() == nil {
 		return tag, nil
 	}
-	_, err := j.docker(ctx, stage, dockerfile, "build", "--progress=plain", "--label", label, "-t", tag, "-")
+	_, err := j.docker(ctx, stage, dockerfile, "build", "--progress=plain", "--platform", "linux/"+j.t.Arch, "--label", label, "-t", tag, "-")
 	return tag, err
 }
 
 func (j *job) build(ctx context.Context) (*Result, error) {
-	say := func(s string) { fmt.Printf("%-13s %s\n", j.t.ID, s) }
-	f := j.t.Family
+	say := func(s string) { fmt.Printf("%-19s %s\n", j.t.ID, s) }
+	f := j.t.Builder
 
 	// The date keeps package indexes fresh; a stale index gives 404s on install.
+	clean, err := pinImage(ctx, j.t)
+	if err != nil {
+		return nil, j.fail("image", "%w", err)
+	}
 	say("toolchain image")
 	base, err := j.image(ctx, "base", fmt.Sprintf("FROM %s\n# %s\nLABEL packager.date=%[2]s\n%s",
-		j.t.Image, time.Now().UTC().Format(time.DateOnly), f.Base))
+		clean, time.Now().UTC().Format(time.DateOnly), f.Base))
 	if err != nil {
 		return nil, err
 	}
 
 	say("resolve build deps")
-	deps, err := j.resolve(ctx, base)
+	var wants []OneOf
+	for _, c := range j.m.BuildRequires {
+		wants = append(wants, OneOf{c})
+	}
+	for _, d := range j.m.Runtime.all() {
+		wants = append(wants, d.Needs)
+	}
+	all, err := j.resolve(ctx, base, wants)
 	if err != nil {
 		return nil, err
+	}
+	deps := map[string]string{}
+	for _, c := range j.m.BuildRequires {
+		deps[c] = all[c]
 	}
 	img := base
 	if pkgs := sortedValues(deps); len(pkgs) > 0 {
@@ -190,6 +207,10 @@ func (j *job) build(ctx context.Context) (*Result, error) {
 		}
 	}
 
+	res.RuntimeDeps = appendNew(res.RuntimeDeps, j.packages(j.m.Runtime.Requires, all, false))
+	res.Recommends = j.packages(j.m.Runtime.Recommends, all, f.OptionalReasons)
+	res.Suggests = j.packages(j.m.Runtime.Suggests, all, f.OptionalReasons)
+
 	say("pack")
 	if res.Package, err = j.pack(res); err != nil {
 		return nil, j.fail("pack", "%w", err)
@@ -202,7 +223,7 @@ func (j *job) build(ctx context.Context) (*Result, error) {
 	}
 	inside := "/pkg/" + filepath.Base(abs)
 	script := f.Test + "\nexport LC_ALL=C.UTF-8\n" + testScript(j.m.Test)
-	if _, err := j.run(ctx, "test", j.t.Image, script, []string{"-v", abs + ":" + inside + ":ro"}, []string{inside}); err != nil {
+	if _, err := j.run(ctx, "test", clean, script, []string{"-v", abs + ":" + inside + ":ro"}, []string{inside}); err != nil {
 		return nil, err
 	}
 	say("ok  " + res.Package)
@@ -218,48 +239,77 @@ func testScript(tests []string) string {
 	return b.String()
 }
 
-func (j *job) resolve(ctx context.Context, base string) (map[string]string, error) {
-	deps := map[string]string{}
+// packages maps runtime deps to names. pacman shows the reason after a colon; deb and rpm have no such field.
+func (j *job) packages(deps []RuntimeDep, names map[string]string, reasons bool) []string {
+	var out []string
+	for _, d := range deps {
+		s := names[strings.Join(d.Needs, "|")]
+		if reasons && d.For != "" {
+			s += ": " + d.For
+		}
+		out = appendNew(out, []string{s})
+	}
+	return out
+}
+
+func appendNew(to, add []string) []string {
+	for _, a := range add {
+		if !slices.Contains(to, a) {
+			to = append(to, a)
+		}
+	}
+	return to
+}
+
+func (j *job) resolve(ctx context.Context, base string, wants []OneOf) (map[string]string, error) {
+	found := map[string][]string{}
 	var ask []string
-	for _, r := range j.m.BuildRequires {
-		c, err := parseCapability(r)
+	for _, want := range wants {
+		for _, r := range want {
+			c, err := parseCapability(r)
+			if err != nil {
+				return nil, err
+			}
+			if p, ok := j.o.lookup(j.t, c); ok {
+				found[r] = []string{p}
+			} else {
+				ask = appendNew(ask, []string{r})
+			}
+		}
+	}
+	if len(ask) > 0 {
+		out, err := j.run(ctx, "resolve", base, j.t.Builder.Resolve, nil, ask)
 		if err != nil {
 			return nil, err
 		}
-		if p, ok := j.o.lookup(j.t, c); ok {
-			deps[r] = p
-		} else {
-			ask = append(ask, r)
+		for _, l := range nonEmptyLines(out) {
+			c, p, ok := strings.Cut(l, "\t")
+			if !ok || !pkgRe.MatchString(p) {
+				return nil, j.fail("resolve", "unexpected resolver output %q", l)
+			}
+			found[c] = append(found[c], p)
 		}
 	}
-	if len(ask) == 0 {
-		return deps, nil
-	}
-	out, err := j.run(ctx, "resolve", base, j.t.Family.Resolve, nil, ask)
-	if err != nil {
-		return nil, err
-	}
-	found := map[string][]string{}
-	for _, l := range nonEmptyLines(out) {
-		c, p, ok := strings.Cut(l, "\t")
-		if !ok || !pkgRe.MatchString(p) {
-			return nil, j.fail("resolve", "unexpected resolver output %q", l)
-		}
-		found[c] = append(found[c], p)
-	}
+	return pick(wants, found, func(err error) error { return j.fail("resolve", "%w", err) })
+}
+
+// pick chooses one package per want, keyed by the want's alternatives joined with "|".
+func pick(wants []OneOf, found map[string][]string, fail func(error) error) (map[string]string, error) {
+	deps := map[string]string{}
 	var problems []error
-	for _, c := range ask {
-		switch p := found[c]; len(p) {
-		case 0:
-			problems = append(problems, fmt.Errorf("%s: no package provides it", c))
-		case 1:
-			deps[c] = p[0]
-		default:
-			problems = append(problems, fmt.Errorf("%s: ambiguous, pick one in overrides: %s", c, strings.Join(p, ", ")))
+	for _, want := range wants {
+		key := strings.Join(want, "|")
+		i := slices.IndexFunc(want, func(c string) bool { return len(found[c]) > 0 })
+		if i < 0 {
+			problems = append(problems, fmt.Errorf("%s: no package provides it", key))
+		} else if p := found[want[i]]; len(p) > 1 {
+			problems = append(problems, fmt.Errorf("%s: ambiguous, pick one in overrides: %s", want[i], strings.Join(p, ", ")))
+		} else {
+			deps[key] = p[0]
 		}
 	}
 	if err := errors.Join(problems...); err != nil {
-		return nil, j.fail("resolve", "%w", err)
+		return nil, fail(err)
 	}
 	return deps, nil
 }
@@ -289,7 +339,7 @@ func (j *job) compile(ctx context.Context, img string) error {
 	script := `mkdir /tmp/build && cd /tmp/build && tar xf /source --strip-components=1
 export HOME=/tmp DESTDIR=/stage
 set +u
-` + j.t.Family.Env + "\nset -u\n"
+` + j.t.Builder.Env + "\nset -u\n"
 	var args []string
 	switch j.m.Build.System {
 	case "autotools":
@@ -302,8 +352,8 @@ make install
 	case "script":
 		script += j.m.Build.Script + "\n"
 	}
-	script += `mkdir -p /stage/.licenses
-` + licenseCopies(j.m.LicenseFiles) + `
+	script += "mkdir -p /stage/.licenses /stage/.docs\n" +
+		copies(j.m.LicenseFiles, ".licenses") + copies(j.m.Docs, ".docs") + `
 find /stage -type f -exec sh -c 'for f; do if file -b "$f" | grep -q "^ELF.*\(executable\|shared object\)"; then strip --strip-unneeded "$f"; fi; done' sh {} +`
 	_, err := j.run(ctx, "build", img, script, []string{
 		"--network", "none", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
@@ -315,10 +365,10 @@ find /stage -type f -exec sh -c 'for f; do if file -b "$f" | grep -q "^ELF.*\(ex
 	return err
 }
 
-func licenseCopies(paths []string) string {
+func copies(paths []string, dir string) string {
 	var b strings.Builder
 	for _, p := range paths {
-		fmt.Fprintf(&b, "cp -- %s /stage/.licenses/\n", shellQuote(p))
+		fmt.Fprintf(&b, "cp -- %s /stage/%s/\n", shellQuote(p), dir)
 	}
 	return b.String()
 }
@@ -329,7 +379,7 @@ var libdirRe = regexp.MustCompile(`^/usr/(lib64|lib/[a-z0-9_]+-linux-gnu[a-z0-9]
 func (j *job) inspect() (*Result, error) {
 	r := &Result{Target: j.t.ID, Needed: map[string][]string{}}
 	err := j.walk(func(full, dest string, d fs.DirEntry) error {
-		if strings.HasPrefix(dest, "/.licenses/") {
+		if strings.HasPrefix(dest, "/.licenses/") || strings.HasPrefix(dest, "/.docs/") {
 			return nil
 		}
 		r.Files = append(r.Files, libdirRe.ReplaceAllString(dest, "$$LIBDIR/"))
@@ -379,16 +429,20 @@ func (j *job) walk(fn func(full, dest string, d fs.DirEntry) error) error {
 }
 
 func (j *job) pack(r *Result) (string, error) {
-	f := j.t.Family
+	f := j.t.Builder
 	info := &nfpm.Info{
-		Name: j.m.Name, Arch: "amd64", Platform: "linux",
+		Name: j.m.Name, Arch: j.t.Arch, Platform: "linux",
 		Version: j.m.Version, VersionSchema: "none", Release: j.release(),
-		Section: "misc", Priority: "optional",
+		Section: j.m.Section, Priority: "optional",
 		Maintainer: j.m.Maintainer, Description: j.m.Summary,
 		Homepage: j.m.Homepage, License: j.m.License,
 		DisableGlobbing: true,
 	}
-	info.Depends = r.RuntimeDeps
+	// deb and rpm take the summary from the first line; pacman only has room for the summary.
+	if j.m.Description != "" && f.LongDescription {
+		info.Description += "\n" + strings.TrimSpace(j.m.Description)
+	}
+	info.Depends, info.Recommends, info.Suggests = r.RuntimeDeps, r.Recommends, r.Suggests
 	info.ArchLinux.Packager = j.m.Maintainer
 	info.RPM.BuildHost = "packager" // the default leaks the real hostname
 	err := j.walk(func(full, dest string, d fs.DirEntry) error {
@@ -400,11 +454,10 @@ func (j *job) pack(r *Result) (string, error) {
 			FileInfo: &files.ContentFileInfo{Owner: "root", Group: "root", MTime: st.ModTime()}}
 		switch {
 		case strings.HasPrefix(dest, "/.licenses/"):
-			dir := "/usr/share/licenses/"
-			if f == deb {
-				dir = "/usr/share/doc/"
-			}
-			c.Destination = path.Join(dir, j.m.Name, path.Base(dest))
+			c.Destination = path.Join(f.LicenseDir, j.m.Name, path.Base(dest))
+			c.FileInfo.Mode = 0o644
+		case strings.HasPrefix(dest, "/.docs/"):
+			c.Destination = path.Join("/usr/share/doc", j.m.Name, path.Base(dest))
 			c.FileInfo.Mode = 0o644
 		case d.Type()&fs.ModeSymlink != 0:
 			c.Type = files.TypeSymlink

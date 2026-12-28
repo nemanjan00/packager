@@ -1,0 +1,53 @@
+name: htop
+version: 3.5.3
+release: 1
+summary: Interactive process viewer
+description: |
+  htop is a text-mode process viewer similar to top. It scrolls vertically and
+  horizontally, shows full command lines, and can kill or renice processes
+  without typing their PIDs.
+section: utils
+homepage: https://htop.dev/
+license: GPL-2.0-or-later
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/htop-dev/htop/releases/download/3.5.3/htop-3.5.3.tar.xz
+  sha256: a8b164386494cb85bb255a415a3f5f80afe7a0c4491da5d113b3a0f951087e65
+license_files: [COPYING]
+docs: [AUTHORS, ChangeLog, README.md]
+
+build_requires:
+  - pkgconfig(ncursesw)
+  - pkgconfig(libcap)
+  - pkgconfig(libnl-3.0)
+  - pkgconfig(libnl-genl-3.0)
+  - header(sensors/sensors.h)
+
+build:
+  system: autotools
+  configure:
+    - --enable-unicode
+    - --enable-affinity
+    - --enable-capabilities
+    - --enable-delayacct
+    - --enable-sensors
+
+# Linked libraries are detected. These are not: htop uses dlopen() and exec().
+runtime:
+  recommends:
+    - {needs: [soname(libsensors.so.5), soname(libsensors.so.4)], for: CPU temperatures}
+    - {needs: soname(libnl-3.so.200), for: delay accounting}
+    - {needs: soname(libnl-genl-3.so.200), for: delay accounting}
+    - {needs: soname(libsystemd.so.0), for: systemd meter}
+  suggests:
+    - {needs: cmd(lsof), for: show files opened by a process}
+    - {needs: cmd(strace), for: attach to a running process}
+
+test:
+  - htop --version | grep -F 3.5.3
+  - htop --sort-key help | grep PERCENT_CPU
+  - test -f /usr/share/applications/htop.desktop
+
+compare:
+  equivalent_libs:
+    - [libtinfo, libtinfow, libncurses, libncursesw]

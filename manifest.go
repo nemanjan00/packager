@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,15 +17,52 @@ type Manifest struct {
 	Version       string   `yaml:"version"`
 	Release       int      `yaml:"release"`
 	Summary       string   `yaml:"summary"`
+	Description   string   `yaml:"description"`
+	Section       string   `yaml:"section"` // Debian archive section
 	Homepage      string   `yaml:"homepage"`
 	License       string   `yaml:"license"`
 	Maintainer    string   `yaml:"maintainer"`
 	Source        Source   `yaml:"source"`
 	LicenseFiles  []string `yaml:"license_files"`
+	Docs          []string `yaml:"docs"`
 	BuildRequires []string `yaml:"build_requires"`
+	Runtime       Runtime  `yaml:"runtime"`
 	Build         Build    `yaml:"build"`
 	Test          []string `yaml:"test"`
 	Compare       Compare  `yaml:"compare"`
+}
+
+// Runtime lists what ELF scanning cannot see: dlopen'd libraries, commands, data.
+type Runtime struct {
+	Requires   []RuntimeDep `yaml:"requires"`
+	Recommends []RuntimeDep `yaml:"recommends"`
+	Suggests   []RuntimeDep `yaml:"suggests"`
+}
+
+type RuntimeDep struct {
+	Needs OneOf  `yaml:"needs"`
+	For   string `yaml:"for"` // shown to users where the format allows it
+}
+
+// OneOf is a capability, or a list of alternatives where the first one the distro has wins.
+type OneOf []string
+
+func (o *OneOf) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*o = OneOf{n.Value}
+		return nil
+	}
+	return n.Decode((*[]string)(o))
+}
+
+func (r Runtime) all() []RuntimeDep { return slices.Concat(r.Requires, r.Recommends, r.Suggests) }
+
+func (r Runtime) capabilities() []string {
+	var out []string
+	for _, d := range r.all() {
+		out = appendNew(out, d.Needs)
+	}
+	return out
 }
 
 type Source struct {
@@ -51,7 +89,7 @@ var (
 	versionRe = regexp.MustCompile(`^[0-9][A-Za-z0-9.+~]*$`)
 	sha256Re  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	pkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]*$`)
-	capRe     = regexp.MustCompile(`^(pkgconfig|cmd|header)\(([A-Za-z0-9][A-Za-z0-9+._/-]*)\)$`)
+	capRe     = regexp.MustCompile(`^(pkgconfig|cmd|header|soname)\(([A-Za-z0-9][A-Za-z0-9+._/-]*)\)$`)
 )
 
 type Capability struct{ Kind, Name string }
@@ -61,9 +99,18 @@ func (c Capability) String() string { return c.Kind + "(" + c.Name + ")" }
 func parseCapability(s string) (Capability, error) {
 	m := capRe.FindStringSubmatch(s)
 	if m == nil {
-		return Capability{}, fmt.Errorf("bad capability %q: want pkgconfig(x), cmd(x) or header(x.h)", s)
+		return Capability{}, fmt.Errorf("bad capability %q: want pkgconfig(x), cmd(x), header(x.h) or soname(x.so.1)", s)
 	}
 	return Capability{m[1], m[2]}, nil
+}
+
+// parseBuildCapability rejects soname(), which names a runtime library, not something to build against.
+func parseBuildCapability(s string) error {
+	c, err := parseCapability(s)
+	if err == nil && c.Kind == "soname" {
+		err = fmt.Errorf("%s: soname() is only for runtime", s)
+	}
+	return err
 }
 
 func decodeStrict(path string, out any) error {
@@ -80,7 +127,7 @@ func decodeStrict(path string, out any) error {
 }
 
 func loadManifest(path string) (*Manifest, error) {
-	m := &Manifest{Release: 1}
+	m := &Manifest{Release: 1, Section: "misc"}
 	if err := decodeStrict(path, m); err != nil {
 		return nil, err
 	}
@@ -106,6 +153,13 @@ func loadManifest(path string) (*Manifest, error) {
 		check(false, "unknown build.system %q", m.Build.System)
 	}
 	for _, r := range m.BuildRequires {
+		err := parseBuildCapability(r)
+		check(err == nil, "%v", err)
+	}
+	for _, d := range m.Runtime.all() {
+		check(len(d.Needs) > 0, "runtime dependency without needs")
+	}
+	for _, r := range m.Runtime.capabilities() {
 		_, err := parseCapability(r)
 		check(err == nil, "%v", err)
 	}
@@ -138,7 +192,7 @@ func loadOverrides(path string) (Overrides, error) {
 }
 
 func (o Overrides) lookup(t Target, c Capability) (string, bool) {
-	for _, scope := range []string{t.ID, t.Distro} {
+	for _, scope := range t.scopes() {
 		if p, ok := o[scope][c.String()]; ok {
 			return p, true
 		}

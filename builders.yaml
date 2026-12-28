@@ -1,0 +1,139 @@
+# How to build native packages for each distro. Adding a release, or a distro that
+# derives from a known one, needs no Go code.
+#
+# inherit  takes every field from another builder; fields set here replace it.
+#          Dependency overrides follow the same chain.
+# A builder without an image is abstract and only exists to be inherited.
+# {release} is replaced in image and suffix. The suffix keeps package versions
+# distinct per release, so upgrading the distro also upgrades the package.
+#
+# Scripts run under bash -euo pipefail, in a container:
+# base     Dockerfile lines for the toolchain image, rebuilt daily
+# install  installs the packages in "$@"
+# resolve  prints "<capability>\t<package>" for each capability in "$@"
+# env      sets compiler flags and LIBDIR before the build
+# scan     prints runtime dependencies of the ELF files in "$@", one per line
+# test     installs the package file "$1" into a clean image
+deb:
+  format: deb # nfpm packager
+  license_dir: /usr/share/doc
+  optional_reasons: false # "pkg: why" in optional dependencies
+  long_description: true
+  base: |
+    ENV DEBIAN_FRONTEND=noninteractive
+    RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file && apt-file update
+  install: |
+    apt-get install -y --no-install-recommends "$@"
+  resolve: |
+    arch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+    for cap; do
+      n=${cap#*(}; n=${n%)}; q=$(printf %s "$n" | sed 's/[.+]/\\&/g')
+      case $cap in
+        pkgconfig*) s="/pkgconfig/$n.pc"; re="/usr/(lib|lib/$arch|share)/pkgconfig/$q\.pc";;
+        cmd*) s="bin/$n"; re="(/usr)?/s?bin/$q";;
+        header*) s="$n"; re="/usr/include/($arch/)?$q";;
+        soname*) s="/$n"; re="(/usr)?/lib/($arch/)?$q";;
+      esac
+      apt-file search "$s" | grep -E "^[^:]+: $re\$" | cut -d: -f1 | sort -u | sed "s|^|$cap\t|" || true
+    done
+  env: |
+    eval "$(dpkg-buildflags --export=sh)"
+    export LIBDIR=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+  scan: |
+    mkdir -p /tmp/scan/debian && cd /tmp/scan
+    printf 'Source: x\n\nPackage: x\nArchitecture: any\n' > debian/control
+    out=$(dpkg-shlibdeps -O "$@")
+    printf '%s\n' "$out" | sed -n 's/^shlibs:Depends=//p' | sed 's/, /\n/g'
+  test: |
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y --no-install-recommends "$1"
+
+rpm:
+  format: rpm # nfpm packager
+  license_dir: /usr/share/licenses
+  optional_reasons: false # "pkg: why" in optional dependencies
+  long_description: true
+  base: |
+    RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build file diffutils findutils tar gzip xz bzip2 patch
+  install: |
+    dnf install -y --setopt=install_weak_deps=False "$@"
+  resolve: |
+    for cap; do
+      n=${cap#*(}; n=${n%)}
+      case $cap in
+        pkgconfig*) p=$cap;;
+        cmd*) p=/usr/bin/$n;;
+        header*) p=/usr/include/$n;;
+        soname*) p="$n()(64bit)";;
+      esac
+      dnf -q repoquery --setopt=optional_metadata_types=filelists --latest-limit=1 --arch="$(uname -m),noarch" --qf '%{name}\n' --whatprovides "$p" | sort -u | sed "/^\$/d;s|^|$cap\t|"
+    done
+  env: |
+    export RPM_ARCH=$(uname -m) RPM_PACKAGE_NAME=$NAME RPM_PACKAGE_VERSION=$VERSION RPM_PACKAGE_RELEASE=$RELEASE
+    export CFLAGS="$(rpm -E '%{build_cflags}')" CXXFLAGS="$(rpm -E '%{build_cxxflags}')" LDFLAGS="$(rpm -E '%{build_ldflags}')"
+    export LIBDIR=$(rpm -E '%{_libdir}')
+  scan: |
+    for f; do /usr/lib/rpm/elfdeps --requires "$f"; done | sort -u
+  test: |
+    dnf install -y --setopt=install_weak_deps=False "$1"
+
+pacman:
+  format: archlinux # nfpm packager
+  license_dir: /usr/share/licenses
+  optional_reasons: true # "pkg: why" in optional dependencies
+  long_description: false
+  base: |
+    RUN pacman -Syu --noconfirm --needed base-devel && pacman -Fy
+  install: |
+    pacman -S --noconfirm --needed "$@"
+  resolve: |
+    for cap; do
+      n=${cap#*(}; n=${n%)}; q=$(printf %s "$n" | sed 's/[.+]/\\&/g')
+      case $cap in
+        pkgconfig*) re="^usr/(lib|share)/pkgconfig/$q\.pc\$";;
+        cmd*) re="^usr/bin/$q\$";;
+        header*) re="^usr/include/$q\$";;
+        soname*) re="^usr/lib/$q\$";;
+      esac
+      { pacman -Fxq "$re" || true; } | sed 's|.*/||' | sort -u | sed "s|^|$cap\t|"
+    done
+  env: |
+    . /etc/makepkg.conf
+    export CFLAGS CXXFLAGS LDFLAGS LIBDIR=/usr/lib
+  scan: |
+    for f; do
+      ldd "$f" > /tmp/ldd
+      if grep 'not found' /tmp/ldd >&2; then exit 1; fi
+      readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r so; do
+        p=$(awk -v s="$so" '$1==s && $2=="=>" {print $3}' /tmp/ldd)
+        [ -n "$p" ] || p=/usr/lib/$so
+        pacman -Qqo "$(realpath "$p")"
+      done
+    done | sort -u
+  test: |
+    pacman -Syu --noconfirm && pacman -U --noconfirm "$1"
+
+debian:
+  inherit: deb
+  image: debian:{release}
+  suffix: ~deb{release}
+  releases: ["12", "13"]
+  arches: [amd64, arm64]
+
+ubuntu:
+  inherit: debian
+  image: ubuntu:{release}
+  suffix: ~ubuntu{release}
+  releases: ["24.04", "26.04"]
+
+fedora:
+  inherit: rpm
+  image: fedora:{release}
+  suffix: .fc{release}
+  releases: ["44", "45"]
+  arches: [amd64, arm64]
+
+arch: # rolling, so no releases
+  inherit: pacman
+  image: archlinux:latest
+  arches: [amd64]
