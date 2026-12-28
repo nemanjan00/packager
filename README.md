@@ -49,7 +49,8 @@ See `packages/htop/package.yaml`. Build dependencies are capabilities, not packa
 3. compiles as non-root, offline, with the distro's own compiler flags
 4. finds runtime dependencies in the ELF files
 5. packs with the distro's own tools
-6. installs the package in a clean image and runs the manifest's tests
+6. installs the package in a clean image and runs the manifest's tests, then installs it over
+   the version that is published now, as an upgrade
 
 Interpreters, Python requirements and Perl modules of installed scripts become dependencies too.
 

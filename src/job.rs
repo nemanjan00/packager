@@ -77,6 +77,13 @@ pub struct OwnPackage {
     pub needs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Previous {
+    pub files: Vec<PathBuf>,
+    /// Our other packages that they need.
+    pub own: BTreeSet<String>,
+}
+
 /// The packages with these names and everything of ours that they need in turn.
 pub fn closure<'o>(own: &'o [OwnPackage], names: &BTreeSet<String>) -> Vec<&'o OwnPackage> {
     let mut seen = BTreeSet::new();
@@ -96,6 +103,8 @@ pub struct Job {
     pub overrides: Arc<Overrides>,
     pub files: Arc<Files>,
     pub own: Arc<Vec<OwnPackage>>,
+    /// What this recipe has published for the target now, to test the upgrade from it.
+    pub previous: Arc<Previous>,
     pub target: Target,
     pub source: PathBuf,
     /// How often this version was already published for the target.
@@ -233,7 +242,9 @@ impl Job {
 
         self.stage("test");
         let files: Vec<PathBuf> = res.outputs.iter().map(|o| self.dir.join(&o.file)).collect();
-        self.test(&clean, &files, &res.outputs.iter().flat_map(|o| o.own.clone()).collect()).await?;
+        let own = res.outputs.iter().flat_map(|o| o.own.clone()).collect();
+        self.test(&clean, &files, &own).await?;
+        self.test_upgrade(&clean, &files, &own).await?;
         Ok(res)
     }
 
@@ -630,6 +641,7 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
         write("requires", requires.iter().map(|r| format!("{r}\t\n")).collect())?;
         write("recommends", lines(recommends))?;
         write("suggests", lines(suggests))?;
+        write("siblings", part.siblings.iter().map(|n| format!("{n}\n")).collect())?;
         let units = m.services.iter().filter(|s| part.has(&format!("/usr/lib/systemd/system/{}", s.unit)));
         let services: String = units.map(|s| format!("{}\t{}\t{}\n", s.unit, s.enable.name(), u8::from(s.restart))).collect();
         let owned = m.permissions.iter().filter(|p| part.has(&p.path));
@@ -715,6 +727,38 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
         std::fs::create_dir_all(to.parent().context("dist has a parent")?)?;
         std::fs::rename(file, to)?;
         Ok(rel)
+    }
+
+    /// Installs what is published now and then the new packages over it, as users will.
+    async fn test_upgrade(&self, clean: &str, files: &[PathBuf], own: &BTreeSet<String>) -> Result<()> {
+        if self.previous.files.is_empty() {
+            return Ok(());
+        }
+        let mut copy_in = Vec::new();
+        let sets = [("old", &self.previous.files, &self.previous.own), ("new", &files.to_vec(), own)];
+        for (dir, files, own) in sets {
+            for f in files.iter().chain(closure(&self.own, own).into_iter().map(|p| &p.file)) {
+                let name = f.file_name().and_then(|n| n.to_str()).context("package file name")?;
+                // docker cp needs the directory, so the file name says which set it is in.
+                copy_in.push((f.clone(), format!("/tmp/{dir}:{name}")));
+            }
+        }
+        let script = format!(
+            r#"mkdir /tmp/old /tmp/new
+for f in /tmp/old:* /tmp/new:*; do mv "$f" "/tmp/$(basename "$f" | sed 's|:|/|')"; done
+install_files() {{
+{}
+}}
+echo 'upgrade from the published version'
+if ! install_files /tmp/old/* > /tmp/old.log 2>&1; then
+  tail -5 /tmp/old.log
+  echo 'the published version does not install any more, so there is no upgrade to test'
+  exit 0
+fi
+install_files /tmp/new/*"#,
+            self.target.builder.test
+        );
+        self.docker.run(&self.target, Run { image: clean, script: &script, copy_in, ..Default::default() }).await.map(drop)
     }
 
     /// Installs packages, and those of ours they need, into the clean image and runs the

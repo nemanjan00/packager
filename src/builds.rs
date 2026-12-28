@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compare;
 use crate::docker::{Docker, Log};
 use crate::fetch;
-use crate::job::{BuildResult, Job, Output, OwnPackage};
+use crate::job::{BuildResult, Job, Output, OwnPackage, Previous};
 use crate::known::Known;
 use crate::manifest::{Files, Manifest, parse_overrides};
 use crate::repo::{Published, Repo};
@@ -384,6 +384,7 @@ impl Builds {
                 overrides,
                 files: Arc::new(files),
                 own: Arc::new(self.own_packages(t, &b.package)),
+                previous: Arc::new(self.previous(t, &b.package)),
                 target: t.clone(),
                 source,
                 rebuild,
@@ -500,6 +501,17 @@ impl Builds {
         out
     }
 
+    fn previous(&self, t: &Target, recipe: &str) -> Previous {
+        let mut out = Previous::default();
+        for p in self.repo.list().remove(&t.release).unwrap_or_default() {
+            if p.target == t.id && p.recipe() == recipe {
+                out.files.push(self.repo.live().join(&t.release).join(&p.file));
+                out.own.extend(self.output(&p).map(|o| o.own).unwrap_or_default());
+            }
+        }
+        out
+    }
+
     /// What the build recorded about a published package.
     pub fn output(&self, p: &Published) -> Option<Output> {
         let all = lock(&self.all);
@@ -561,6 +573,7 @@ impl Builds {
             overrides: Default::default(),
             files: Default::default(),
             own: Arc::new(self.own_packages(t, &b.package)),
+            previous: Default::default(),
             target: t.clone(),
             source: PathBuf::new(),
             rebuild: 0,

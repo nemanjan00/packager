@@ -227,6 +227,8 @@ pub struct Part<'m> {
     pub name: String,
     pub sub: Option<&'m SubPackage>,
     pub entries: Vec<Entry>,
+    /// Names of the recipe's other packages.
+    pub siblings: Vec<String>,
 }
 
 impl Part<'_> {
@@ -242,13 +244,13 @@ impl Part<'_> {
 /// Divides files between the packages of a recipe, the main one first. A file goes to the
 /// first package with a matching pattern, and else to the main one.
 pub fn split<'m>(m: &'m Manifest, t: &Target, entries: Vec<Entry>) -> Result<Vec<Part<'m>>> {
-    let mut parts = vec![Part { name: m.name.clone(), sub: None, entries: vec![] }];
+    let mut parts = vec![Part { name: m.name.clone(), sub: None, entries: vec![], siblings: vec![] }];
     for p in m.packages.iter().filter(|p| t.is_in(&p.only)) {
         let name = t.scopes().find_map(|s| p.names.get(s)).unwrap_or(&p.name).clone();
         if parts.iter().any(|q| q.name == name) {
             bail!("two packages are called {name} on {}", t.release);
         }
-        parts.push(Part { name, sub: Some(p), entries: vec![] });
+        parts.push(Part { name, sub: Some(p), entries: vec![], siblings: vec![] });
     }
     for e in entries {
         let n = normal(&e.path);
@@ -259,6 +261,10 @@ pub fn split<'m>(m: &'m Manifest, t: &Target, entries: Vec<Entry>) -> Result<Vec
     }
     if let Some(p) = parts.iter().find(|p| p.entries.is_empty()) {
         bail!("no file belongs to the package {}", p.name);
+    }
+    let names: Vec<String> = parts.iter().map(|p| p.name.clone()).collect();
+    for p in &mut parts {
+        p.siblings = names.iter().filter(|n| **n != p.name).cloned().collect();
     }
     Ok(parts)
 }

@@ -148,6 +148,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
             overrides: overrides.clone(),
             files: files.clone(),
             own: Default::default(),
+            previous: Default::default(),
             target: t.clone(),
             source: source.clone(),
             rebuild: 0,

@@ -20,6 +20,7 @@
 #            services                         unit, enable (distro|always|never), restart (1|0)
 #            owners                           mode, owner, group, path
 #            users, tmpfiles                  the stage has sysusers.d or tmpfiles.d/$NAME.conf
+#            siblings                         other packages of the recipe
 #            shlibs                           Debian's shlibs lines for public libraries
 #            scripts/{pre_install,post_install,post_upgrade,pre_remove,post_remove}
 #            hooks                            exists if the package needs any install script
@@ -101,6 +102,10 @@ deb:
       printf 'Package: %s\nVersion: %s-%s\nArchitecture: %s\n' "$NAME" "$VERSION" "$RELEASE" "$arch"
       printf 'Maintainer: %s\nInstalled-Size: %s\nSection: %s\nPriority: optional\n' "$MAINTAINER" "$size" "$SECTION"
       join Depends < /tmp/requires
+      if has siblings; then
+        # Files can move between the packages of a recipe from one version to the next.
+        for f in Breaks Replaces; do sed "s/\$/ (<< $VERSION-$RELEASE)/" /meta/siblings | join $f; done
+      fi
       if has recommends; then cut -f1 /meta/recommends | join Recommends; fi
       if has suggests; then cut -f1 /meta/suggests | join Suggests; fi
       [ -z "$HOMEPAGE" ] || printf 'Homepage: %s\n' "$HOMEPAGE"
