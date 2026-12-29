@@ -11,6 +11,9 @@
 # base     Dockerfile lines for the toolchain image, rebuilt daily
 # install  installs the packages in "$@"
 # resolve  prints "<capability>\t<package>" for each capability in "$@"
+# capabilities  the other way round: "<package>\t<capability>" for what each package in "$@"
+#          has, or + if every toolchain has it and - if there is no such package. Only needed
+#          for the distro whose recipes can be imported
 # env      sets compiler flags and LIBDIR before the build
 # scan     prints runtime dependencies of the ELF files in "$@", one per line
 # pack     builds one package file into /out from the tree in /stage, using the variables
@@ -49,6 +52,8 @@ deb:
   license_dir: /usr/share/doc
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
+    # Docker images leave out documentation, but some builds read it, such as license texts.
+    RUN printf 'path-include=/usr/share/doc/*\npath-include=/usr/share/man/*\n' > /etc/dpkg/dpkg.cfg.d/zz-docs
     RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl autoconf automake libtool && apt-file update
     # Newer Ubuntu has coreutils written in Rust, which fail on large inode numbers on 32-bit.
     RUN if apt-cache show coreutils-from-gnu > /dev/null 2>&1; then apt-get install -y --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-; fi
@@ -233,6 +238,8 @@ rpm:
   format: rpm
   license_dir: /usr/share/licenses
   base: |
+    # Docker images leave out documentation, but some builds read it, such as license texts.
+    RUN sed -i 's/^tsflags=nodocs/tsflags=/' /etc/dnf/dnf.conf
     RUN dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make pkgconf-pkg-config redhat-rpm-config annobin-plugin-gcc rpm-build systemd-rpm-macros python3-packaging perl-interpreter autoconf automake libtool createrepo_c file diffutils findutils tar gzip xz bzip2 patch
   install: |
     dnf install -y --setopt=install_weak_deps=False "$@"
@@ -348,6 +355,8 @@ pacman:
   format: pacman
   license_dir: /usr/share/licenses
   base: |
+    # Docker images leave out documentation, but some builds read it, such as license texts.
+    RUN sed -i 's/^NoExtract.*share\/\(doc\|man\)/#&/' /etc/pacman.conf
     RUN pacman -Syu --noconfirm --needed base-devel python-packaging && pacman -Fy
   install: |
     pacman -S --noconfirm --needed "$@"
@@ -365,6 +374,16 @@ pacman:
         perl*) re="^usr/(lib|share)/perl5/([0-9.]+/)?[a-z]+_perl/$(printf %s "$n" | sed 's|::|/|g')\.pm\$";;
       esac
       { pacman -Fxq "$re" || true; } | sed 's|.*/||' | sort -u | sed "s|^|$cap\t|"
+    done
+  capabilities: |
+    for p; do
+      case $p in glibc|gcc|gcc-libs|libgcc|libstdc++|binutils|make|pkgconf|pkg-config|base-devel|autoconf|automake|libtool|patch|bash|sh|coreutils)
+        printf '%s\t+\n' "$p"; continue;; esac
+      pacman -Fl "$p" > /tmp/list 2> /dev/null || { printf '%s\t-\n' "$p"; continue; }
+      sed -nE -e 's#^[^ ]+ ##' -e 's#^usr/(lib|share)/pkgconfig/([^/]+)\.pc$#pkgconfig(\2)#p' \
+        -e 's#^usr/bin/([^/]+)$#cmd(\1)#p' -e 's#^usr/include/(.+\.h)$#header(\1)#p' \
+        -e 's#^usr/lib/python3[^/]*/site-packages/([^/]+)-[^-/]*\.(dist|egg)-info/(METADATA|PKG-INFO)$#python(\1)#p' /tmp/list |
+        awk -v p="$p" -F'(' '++n[$1] <= 300 { print p "\t" $0 } END { if (!NR) print p "\t=" }'
     done
   env: |
     . /etc/makepkg.conf
@@ -506,6 +525,8 @@ appimage:
   arches: [amd64, arm64]
   base: |
     ENV DEBIAN_FRONTEND=noninteractive
+    # Docker images leave out documentation, but some builds read it, such as license texts.
+    RUN printf 'path-include=/usr/share/doc/*\npath-include=/usr/share/man/*\n' > /etc/dpkg/dpkg.cfg.d/zz-docs
     RUN apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev pkgconf file ca-certificates apt-file apt-utils python3-packaging perl autoconf automake libtool patchelf squashfs-tools curl && apt-file update
     RUN set -e; case $(uname -m) in \
         x86_64) sum=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d;; \

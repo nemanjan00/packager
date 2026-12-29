@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Url, redirect};
 
-use crate::manifest::{Files, Source};
+use crate::manifest::{ExtraSource, Files, Source};
 use crate::sign::verify;
 use crate::util::{sha256, write_file};
 use crate::vcs;
@@ -130,7 +130,29 @@ pub async fn source(cache: &Path, s: &Source, commit: Option<&str>) -> Result<Fe
         let c = vcs::checkout(cache, url, s.branch.as_deref(), commit.or(s.commit.as_deref())).await?;
         return Ok(Fetched { path: c.tarball, git: Some((c.commit, c.version)) });
     }
-    Ok(Fetched { path: pinned(cache, s).await?, git: None })
+    Ok(Fetched { path: pinned(cache, &s.url, &s.sha256).await?, git: None })
+}
+
+/// Makes sure the extra sources are in the cache.
+pub async fn extra(cache: &Path, all: &[ExtraSource]) -> Result<()> {
+    for s in all {
+        pinned(cache, &s.url, &s.sha256).await.with_context(|| format!("extra source {}", s.name))?;
+    }
+    Ok(())
+}
+
+/// Files to copy into a container where unpack_extra looks for them.
+pub fn extra_copies(cache: &Path, all: &[ExtraSource]) -> Vec<(PathBuf, String)> {
+    all.iter().map(|s| (source_path(cache, &s.sha256), format!("/extra-{}", s.name))).collect()
+}
+
+/// Shell that puts the extra sources in $SOURCES. The names are checked by the manifest.
+pub fn unpack_extra(all: &[ExtraSource]) -> String {
+    let one = |s: &ExtraSource| match s.unpack {
+        true => format!("mkdir \"$SOURCES/{0}\" && tar xf /extra-{0} -C \"$SOURCES/{0}\" --strip-components=1\n", s.name),
+        false => format!("cp /extra-{0} \"$SOURCES/{0}\"\n", s.name),
+    };
+    all.iter().map(one).collect()
 }
 
 /// Checks the signature a recipe asks for.
@@ -149,17 +171,17 @@ pub async fn check_signature(cache: &Path, s: &Source, file: &Path, files: &File
 }
 
 /// Downloads a file once and refuses any content but the pinned one.
-async fn pinned(cache: &Path, s: &Source) -> Result<PathBuf> {
-    let path = source_path(cache, &s.sha256);
+async fn pinned(cache: &Path, url: &str, sha: &str) -> Result<PathBuf> {
+    let path = source_path(cache, sha);
     if let Ok(b) = tokio::fs::read(&path).await
-        && sha256(&b) == s.sha256
+        && sha256(&b) == sha
     {
         return Ok(path);
     }
-    let b = get(&s.url, MAX_SOURCE).await?;
+    let b = get(url, MAX_SOURCE).await?;
     let got = sha256(&b);
-    if got != s.sha256 {
-        bail!("{}: sha256 is {got}, the manifest pins {}", s.url, s.sha256);
+    if got != sha {
+        bail!("{url}: sha256 is {got}, the manifest pins {sha}");
     }
     write_file(&path, &b, 0o644)?;
     Ok(path)

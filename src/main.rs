@@ -12,6 +12,7 @@ mod known;
 mod manifest;
 mod mcp;
 mod pages;
+mod pkgbuild;
 mod repo;
 mod server;
 mod shell;
@@ -47,6 +48,8 @@ struct Cli {
 enum Command {
     /// Build a manifest once, into dist/
     Build(BuildArgs),
+    /// Turn a PKGBUILD from Arch Linux or the AUR into the draft of a recipe
+    Import(ImportArgs),
     /// Run the web UI, API, tuning harness and package repositories
     Serve(ServeArgs),
     /// List all known targets
@@ -70,6 +73,17 @@ struct BuildArgs {
 }
 
 #[derive(Args)]
+struct ImportArgs {
+    /// Name of the package on Arch
+    name: String,
+    /// Directory for the new recipe, which gets a directory of its own there
+    #[arg(long, default_value = "packages")]
+    out: PathBuf,
+    #[arg(long, default_value = "Packager Prototype <packager@localhost>", env = "PACKAGER_MAINTAINER")]
+    maintainer: String,
+}
+
+#[derive(Args)]
 struct ServeArgs {
     /// Directory for all state
     #[arg(long, default_value = "data", env = "PACKAGER_DATA")]
@@ -85,6 +99,9 @@ struct ServeArgs {
     /// Targets built at the same time [default: a quarter of the CPUs, at most 8]
     #[arg(long, env = "PACKAGER_PARALLEL")]
     parallel: Option<usize>,
+    /// Also build for CPUs this machine does not have, under QEMU, which is slow
+    #[arg(long, env = "PACKAGER_EMULATE")]
+    emulate: bool,
     /// Memory limit of one build in GiB [default: the machine's memory divided by --parallel]
     #[arg(long, env = "PACKAGER_MEMORY")]
     memory: Option<u64>,
@@ -128,6 +145,7 @@ async fn main() -> Result<()> {
         Command::Targets => targets.iter().for_each(|t| println!("{}", t.id)),
         Command::ShellCommands => shell::main()?,
         Command::Build(a) => build(a, &targets).await?,
+        Command::Import(a) => import(a, &targets).await?,
         Command::Serve(a) => serve(a, targets).await?,
     }
     Ok(())
@@ -141,6 +159,18 @@ async fn shutdown() {
     }
 }
 
+async fn import(a: ImportArgs, all: &[Target]) -> Result<()> {
+    let recipe = pkgbuild::get(&a.name).await?;
+    let docker = docker::Docker::quiet(&CancellationToken::new());
+    let arch = target::importer(all)?;
+    let draft = recipe.draft(&a.name, &a.maintainer, ".packager".as_ref(), &docker, arch).await?;
+    let dir = a.out.join(&a.name);
+    draft.write(&dir)?;
+    println!("{}", dir.join("package.yaml").display());
+    draft.notes.iter().for_each(|n| println!("  to do: {n}"));
+    Ok(())
+}
+
 async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     let manifest = std::fs::read_to_string(&a.manifest).with_context(|| a.manifest.display().to_string())?;
     let manifest = Arc::new(manifest::Manifest::parse(&manifest)?);
@@ -152,6 +182,7 @@ async fn build(a: BuildArgs, all: &[Target]) -> Result<()> {
     targets.retain(|t| t.takes(&manifest));
     let work = PathBuf::from(".packager");
     let source = fetch::source(&work, &manifest.source, None).await?;
+    fetch::extra(&work, &manifest.extra_sources).await?;
     fetch::check_signature(&work, &manifest.source, &source.path, &files).await?;
     let manifest = match &source.git {
         Some((_, version)) => Arc::new(manifest::Manifest::clone(&manifest).with_version(version)),
@@ -247,8 +278,17 @@ async fn serve(a: ServeArgs, targets: Vec<Target>) -> Result<()> {
     let cache = data.join("cache");
     let repo = Arc::new(repo::Repo::open(data.join("repo"), cache.clone(), signer.clone(), targets.clone())?);
     let known = Arc::new(known::Known::open(data.join("known-packages.json"))?);
-    let builds =
-        builds::Builds::open(data.join("builds"), cache, targets.clone(), repo.clone(), signer.clone(), known, parallel, memory)?;
+    let builds = builds::Builds::open(
+        data.join("builds"),
+        cache,
+        targets.clone(),
+        a.emulate,
+        repo.clone(),
+        signer.clone(),
+        known,
+        parallel,
+        memory,
+    )?;
     let llm = agent::Llm::new(&a.llm_url, &a.llm_model, &a.llm_key)?;
     let harness = agent::Harness::open(data.join("sessions"), store.clone(), builds.clone(), llm, a.maintainer)?;
     let app = Arc::new(server::App {
@@ -364,9 +404,10 @@ async fn follow(app: &Arc<server::App>, m: &manifest::Manifest, delay_days: Opti
                 recipe,
                 commit: Some(commit),
                 source_commit: Some(head),
-                targets: app.targets.iter().filter(wanted).cloned().collect(),
+                targets: app.builds.targets.iter().filter(wanted).cloned().collect(),
                 reason: "nightly".into(),
                 session: None,
+                with: vec![],
                 publish: true,
                 keep: None,
             })?;

@@ -71,6 +71,18 @@ const Composer = (id, data) => {
 		Button({ type: "submit", size: "sm", disabled: () => !waiting() || form.busy || !form.text.trim() }, "Send"));
 };
 
+const Dependency = (session) => el("a", {
+	href: "/admin/tuning/" + session.id, class: "flex h-7 items-center gap-2 rounded-md px-2 text-fg-secondary hover:bg-secondary"
+},
+StatusLabel(() => session.status),
+el("span", { class: "min-w-0 flex-1 truncate font-mono text-xs" }, session.package),
+el("span", { class: "text-xs text-fg-tertiary" }, session.published ? "published" : ""));
+
+/** The recipes of packages this one needs, which have to be published before it. */
+const Dependencies = (data) => el("section", { class: "flex flex-col px-2 py-3" },
+	el("h2", { class: "px-2 pb-1 text-xs font-medium text-fg-tertiary" }, "Needs these packages"),
+	list(() => data.data.needs, (session) => session.id + session.status + session.published, Dependency));
+
 const Risks = (risks) => el("ul", { class: "list-disc pl-4" }, ...risks.map((risk) => el("li", {}, risk)));
 
 /** What a person has to know before anything else on the page, also on a phone. */
@@ -92,7 +104,8 @@ const Panel = (data) => {
 			list(() => session().builds, (build) => build, (build) => el("a", {
 				href: "/admin/builds/" + build, class: "flex h-7 items-center gap-2 rounded-md px-2 font-mono text-xs text-fg-secondary hover:bg-secondary"
 			}, Icons.Hammer({ class: "size-3.5 text-fg-quaternary" }), build)),
-			when(() => session().builds.length === 0, () => el("p", { class: "px-2 text-fg-quaternary" }, "None yet"))));
+			when(() => session().builds.length === 0, () => el("p", { class: "px-2 text-fg-quaternary" }, "None yet"))),
+		when(() => data.data.needs.length > 0, () => Dependencies(data)));
 };
 
 export const SessionPage = (id) => {
@@ -124,6 +137,20 @@ export const SessionPage = (id) => {
 			confirmText: publishes ? "Apply and publish" : "Apply"
 		}).then((yes) => yes ? act("apply", "Draft applied") : null);
 	};
+	const publish = () => {
+		const names = data.data.unpublished;
+		const recipes = data.data.needs.concat({ package: session().package, risks: data.data.risks }).filter((one) => names.includes(one.package));
+		return confirmDialog({
+			title: "Publish " + names.length + " packages?",
+			description: el("span", { class: "flex flex-col gap-3 text-left" },
+				el("span", {}, "They are built again from their saved recipes and published in this order. It stops at the first one that fails."),
+				...recipes.map((one) => el("span", { class: "flex flex-col gap-1 rounded-lg border px-3 py-2" },
+					el("span", { class: "font-medium text-foreground" }, one.package),
+					...one.risks.map((risk) => el("span", {}, "• " + risk))))),
+			confirmText: "Publish"
+		}).then((yes) => yes ? act("publish", "Publishing started") : null);
+	};
+	const publishable = () => is("applied") && data.data.needs.length > 0 && data.data.unpublished.length > 0 && data.data.needs.every((one) => one.saved);
 	return Page({
 		icon: Icons.Sparkles,
 		crumbs: [{ label: "Tuning", href: "/admin/tuning" }, { label: () => data.data ? session().package : "Session" }],
@@ -131,7 +158,8 @@ export const SessionPage = (id) => {
 			when(() => is("running"), () => Button({ size: "sm", variant: "outline", onclick: () => act("stop", "Stopping") }, Icons.Square(), "Stop")),
 			when(() => is("review"), () => Button({ size: "sm", variant: "ghost", onclick: discard }, "Discard")),
 			when(() => is("review") && changed(), () => Button({ size: "sm", onclick: apply }, Icons.Check(), () => session().publish ? "Apply and publish" : "Apply draft")),
-			when(() => is("applied"), () => Button({ size: "sm", as: "a", href: "/admin/packages/" + session().package }, "Open package"))
+			when(publishable, () => Button({ size: "sm", onclick: publish }, "Publish all")),
+			when(() => is("applied"), () => Button({ size: "sm", variant: "outline", as: "a", href: "/admin/packages/" + session().package }, "Open package"))
 		],
 		panel: when(() => Boolean(data.data), () => Panel(data))
 	}, Loaded(data, () => Column(

@@ -31,7 +31,8 @@ The container needs the Docker socket to start builds. **That socket is equivale
 the host**, and anyone with the admin token can run build scripts, so keep the port private.
 The public pages, `/repo/` and `/key.asc` need no token. To publish them, put an HTTPS proxy in
 front, set `PACKAGER_URL`, and consider blocking `/admin` and `/api` from outside.
-Building for a foreign architecture needs QEMU's binfmt handlers on the host.
+Building for a foreign architecture needs QEMU's binfmt handlers on the host. The service only
+builds for those with `PACKAGER_EMULATE=true`.
 
 Without Docker Compose:
 
@@ -66,6 +67,12 @@ icons. The files live in `files/` next to the manifest, and `only:` limits one t
       - {file: old-gcc.patch, only: [debian-12]}
     files:
       - {from: app.desktop, to: /usr/share/applications/app.desktop}
+
+`extra_sources:` pins what upstream would download while building, since builds have no network.
+Each one is unpacked at `$SOURCES/<name>`:
+
+    extra_sources:
+      - {name: pffft, url: "https://example.org/pffft-1.0.tar.gz", sha256: ...}
 
 `packages:` splits files into packages of their own, with each distro's usual names. What they
 need from each other is worked out from the files:
@@ -103,6 +110,23 @@ yours fill in what it does not have. When one is published, the packages using i
 
 `runtime:` lists what scanning cannot see, such as libraries opened with `dlopen`.
 `overrides.yaml` maps a capability to a package where lookup is ambiguous or wrong.
+
+## Importing from Arch and the AUR
+
+An import in the UI starts the agent, which begins with a mechanical translation of the PKGBUILD
+and then turns it into a proper recipe that passes on every distro. The translation alone:
+
+    packager import dsd-neo             # writes packages/dsd-neo/package.yaml
+
+It pins the sources, brings patches along, runs the PKGBUILD's own build steps, and looks up what
+each Arch dependency contains, so that `rtl-sdr` becomes `pkgconfig(librtlsdr)` and works on
+every distro. If a dependency is in no distro either, as often in the AUR, the agent has it imported by a
+second agent and builds against the result before anything is published. You look at all the
+recipes and publish them together, in the right order, with **Publish all**. At most eight
+packages are imported this way.
+
+In the translation, `# TODO` comments say what is left; the test is always left, and fails until
+someone writes it. Nothing from the PKGBUILD runs outside the build's sandbox.
 
 ## Recipes in git
 
@@ -266,9 +290,9 @@ setuid files, dependencies of scripts, 32-bit targets and building on your own p
 - Programs named only while a script runs, such as `$(pick_editor)`, and modules of languages
   other than Python and Perl have to be listed under `runtime:`. The build log says which names
   in shell scripts no package has.
-- A package that needs another one from here can only be built once that one is published.
 - Targets exist where the distro publishes images: Arch only for amd64, Fedora not for 32-bit.
-  ARM runs under emulation on an amd64 machine, which is slow.
+  ARM on an amd64 machine needs QEMU and is slow, so the service leaves it out unless
+  `PACKAGER_EMULATE=true`. ARM packages that are already published stay, but are not updated.
 - apt refuses repository metadata after two weeks, and the service signs it again every three
   days. dnf and pacman have no such check, so for them an attacker who can change the traffic
   could keep serving an old, still signed state. HTTPS prevents that.

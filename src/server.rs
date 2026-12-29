@@ -237,7 +237,7 @@ async fn me(State(app): S) -> Json<Value> {
 
 async fn targets(State(app): S) -> Json<Value> {
     let view = |t: &Target| json!({"id": t.id, "release": t.release, "distro": t.distro, "arch": t.arch, "format": t.builder.format, "native": t.arch == native_arch(), "emulated": t.is_emulated()});
-    Json(app.targets.iter().map(view).collect())
+    Json(app.builds.targets.iter().map(view).collect())
 }
 
 #[derive(Serialize)]
@@ -476,9 +476,10 @@ async fn start_build(State(app): S, Json(q): Json<StartBuild>) -> Api<Build> {
         recipe,
         commit: Some(commit),
         source_commit: None,
-        targets: select(&app.targets, &q.targets, &[])?,
+        targets: select(&app.builds.targets, &q.targets, &[])?,
         reason: "started by hand".into(),
         session: None,
+        with: vec![],
         publish: q.publish,
         keep: None,
     })?))
@@ -516,9 +517,10 @@ async fn rerun(State(app): S, Path(id): Path<String>, Json(q): Json<Rerun>) -> A
         commit,
         // Kept targets were built from this commit, so the others have to be too.
         source_commit: keep.as_ref().and_then(|k| k.source_commit.clone()),
-        targets: select(&app.targets, &names, &[])?,
+        targets: select(&app.builds.targets, &names, &[])?,
         reason: format!("rerun of {}", b.id),
         session: b.session,
+        with: b.with,
         publish: b.auto_publish,
         keep,
     })?))
@@ -607,7 +609,16 @@ async fn session(State(app): S, Path(id): Path<String>) -> Api {
     let s = app.harness.get(&id).ok_or_else(|| not_found("session"))?;
     // An update starts from the plain version bump, which nobody has to look at.
     let risks = if s.publish { s.held() } else { risks(&s.original(), &s.draft()) };
-    Ok(Json(json!({"session": s, "risks": risks})))
+    let needs: Vec<Value> = app
+        .harness
+        .needs(&id)
+        .iter()
+        .map(|n| {
+            json!({"id": n.id, "package": n.package, "status": n.status, "saved": n.saved, "needs_human": n.needs_human,
+                "published": !app.builds.published_targets(&n.package).is_empty(), "risks": crate::agent::risks(&n.original(), &n.draft())})
+        })
+        .collect();
+    Ok(Json(json!({"session": s, "risks": risks, "needs": needs, "unpublished": app.harness.unpublished(&id)})))
 }
 
 #[derive(Deserialize)]
@@ -629,6 +640,7 @@ async fn session_action(State(app): S, Path((id, action)): Path<(String, String)
         "stop" => return Err(anyhow!("the session is not running").into()),
         "apply" => app.harness.apply(&id)?,
         "discard" => app.harness.discard(&id)?,
+        "publish" => app.harness.publish_all(&id)?,
         _ => return Err(not_found("action")),
     }
     ok()

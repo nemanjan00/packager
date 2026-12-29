@@ -26,6 +26,9 @@ pub struct Builder {
     pub base: String,
     pub install: String,
     pub resolve: String,
+    /// Only where recipes can be imported from.
+    #[serde(default)]
+    pub capabilities: String,
     pub env: String,
     pub scan: String,
     pub pack: String,
@@ -268,6 +271,11 @@ pub fn select(all: &[Target], names: &[String], arches: &[String]) -> Result<Vec
 
 pub fn ids(ts: &[Target]) -> String {
     ts.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// The target whose index explains the names in imported recipes.
+pub fn importer(all: &[Target]) -> Result<&Target> {
+    prefer_native(all.iter().filter(|t| !t.builder.capabilities.is_empty())).context("no builder can import recipes")
 }
 
 /// The target to use for work that does not depend on the CPU, avoiding emulation.

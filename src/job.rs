@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contents::{self, Entry, Part};
 use crate::docker::{Docker, Run};
+use crate::fetch;
 use crate::manifest::{BuildSteps, Capability, Files, Manifest, Overrides, PACKAGE, Permission, Runtime, RuntimeDep, Service};
 use crate::sign::Signer;
 use crate::target::Target;
@@ -653,8 +654,9 @@ exit $rc"##;
             write_file(&files.join(name), &content, 0o644)?;
         }
         let mut script = String::from(
-            "mkdir /tmp/build /tmp/stage && cd /tmp/build && tar xf /source --strip-components=1\nexport HOME=/tmp DESTDIR=/tmp/stage FILES=/files\n",
+            "mkdir /tmp/build /tmp/stage && cd /tmp/build && tar xf /source --strip-components=1\nexport HOME=/tmp DESTDIR=/tmp/stage FILES=/files SOURCES=/tmp/sources\nmkdir /tmp/sources\n",
         );
+        script += &fetch::unpack_extra(&m.extra_sources);
         for p in m.patches.iter().filter(|p| t.is_in(&p.only)) {
             script += &format!("echo {0}\npatch -p1 --no-backup-if-mismatch < /files/{0}\n", p.file);
         }
@@ -704,18 +706,12 @@ chmod -R u-s,g-s,u+rwX /tmp/stage"#;
         ] {
             opts.extend(["-e".into(), format!("{k}={v}")]);
         }
+        let mut copy_in = vec![(self.source.clone(), "/source".into()), (files, "/files".into())];
+        copy_in.extend(fetch::extra_copies(&self.cache, &m.extra_sources));
         self.docker
             .run(
                 &self.target,
-                Run {
-                    image,
-                    download: None,
-                    script: &script,
-                    opts,
-                    copy_in: vec![(self.source.clone(), "/source".into()), (files, "/files".into())],
-                    copy_out: vec![("/tmp/stage".into(), stage)],
-                    args,
-                },
+                Run { image, download: None, script: &script, opts, copy_in, copy_out: vec![("/tmp/stage".into(), stage)], args },
             )
             .await
             .map(drop)

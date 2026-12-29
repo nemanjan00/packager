@@ -75,6 +75,9 @@ pub struct Build {
     pub overrides: String,
     #[serde(default)]
     pub files: Files,
+    /// Builds of packages that are not published yet, which this one may use.
+    #[serde(default)]
+    pub with: Vec<String>,
     /// Commit of the recipe, unless it is a draft.
     #[serde(default)]
     pub commit: Option<String>,
@@ -102,6 +105,8 @@ pub struct Request {
     pub targets: Vec<Target>,
     pub reason: String,
     pub session: Option<String>,
+    /// Builds of unpublished packages to use, newest first. Only for drafts.
+    pub with: Vec<String>,
     pub publish: bool,
     /// Carry over the targets that passed in this build.
     pub keep: Option<Build>,
@@ -110,7 +115,10 @@ pub struct Request {
 pub struct Builds {
     dir: PathBuf,
     pub cache: PathBuf,
+    /// What this service builds for.
     pub targets: Arc<Vec<Target>>,
+    /// Also the targets it does not build for, which recipes may mention.
+    pub scopes: BTreeSet<String>,
     repo: Arc<Repo>,
     signer: Arc<Signer>,
     pub known: Arc<Known>,
@@ -136,6 +144,7 @@ impl Builds {
         dir: PathBuf,
         cache: PathBuf,
         targets: Arc<Vec<Target>>,
+        emulate: bool,
         repo: Arc<Repo>,
         signer: Arc<Signer>,
         known: Arc<Known>,
@@ -143,6 +152,8 @@ impl Builds {
         memory: u64,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
+        let scopes = targets.iter().flat_map(|t| t.scopes()).map(String::from).collect();
+        let targets: Arc<Vec<Target>> = Arc::new(targets.iter().filter(|t| emulate || !t.is_emulated()).cloned().collect());
         let mut all = BTreeMap::new();
         for e in std::fs::read_dir(&dir)? {
             let file = e?.path().join("build.json");
@@ -170,6 +181,7 @@ impl Builds {
             dir,
             cache,
             targets,
+            scopes,
             repo,
             signer,
             known,
@@ -229,7 +241,7 @@ impl Builds {
     pub fn start(self: &Arc<Self>, mut r: Request) -> Result<Build> {
         let manifest = Arc::new(Manifest::parse(&r.recipe.manifest)?);
         let overrides = Arc::new(parse_overrides(&r.recipe.overrides)?);
-        let scopes: Vec<&str> = self.targets.iter().flat_map(|t| t.scopes()).collect();
+        let scopes: Vec<&str> = self.scopes.iter().map(String::as_str).collect();
         manifest.check_files(&r.recipe.files, &scopes)?;
         if r.targets.is_empty() {
             bail!("no targets selected");
@@ -284,6 +296,7 @@ impl Builds {
             manifest: r.recipe.manifest,
             overrides: r.recipe.overrides,
             files: r.recipe.files,
+            with: r.with,
             commit: r.commit,
             source_commit: r.source_commit,
         };
@@ -417,7 +430,7 @@ impl Builds {
                 manifest,
                 overrides,
                 files: Arc::new(files),
-                own: Arc::new(self.own_packages(t, &b.package)),
+                own: Arc::new(self.own_packages(t, &b.package, &b.with)),
                 previous: Arc::new(self.previous(t, &b.package)),
                 target: t.clone(),
                 source,
@@ -521,16 +534,28 @@ impl Builds {
         Ok(())
     }
 
-    /// What we published for a target, except by one recipe, for others to build on.
-    fn own_packages(&self, t: &Target, except: &str) -> Vec<OwnPackage> {
+    /// What we published for a target, except by one recipe, for others to build on. Builds
+    /// in `with` add recipes that are not published for it.
+    pub fn own_packages(&self, t: &Target, except: &str, with: &[String]) -> Vec<OwnPackage> {
         let mut out = Vec::new();
+        let mut have = BTreeSet::from([except.to_string()]);
         for p in self.repo.list().remove(&t.release).unwrap_or_default() {
             if p.target != t.id || p.recipe() == except {
                 continue;
             }
             let Some(o) = self.output(&p) else { continue };
             let file = self.repo.live().join(&t.release).join(&p.file);
+            have.insert(p.recipe().into());
             out.push(OwnPackage { name: p.package, file, provides: o.provides, needs: o.own });
+        }
+        for b in with.iter().filter_map(|id| self.get(id)) {
+            let passed = b.targets.iter().find(|s| s.id == t.id && s.status == Status::Passed);
+            let Some(r) = passed.and_then(|s| s.result.as_ref()).filter(|_| !have.contains(&b.package)) else { continue };
+            for o in r.outputs(&b.package) {
+                let file = self.dir.join(&b.id).join(&o.file);
+                out.push(OwnPackage { name: o.name, file, provides: o.provides, needs: o.own });
+            }
+            have.insert(b.package);
         }
         out
     }
@@ -601,6 +626,7 @@ impl Builds {
                 targets,
                 reason: "the published package stopped working".into(),
                 session: None,
+                with: vec![],
                 publish: true,
                 keep: None,
             })?;
@@ -610,6 +636,7 @@ impl Builds {
 
     async fn source(&self, id: &str, m: &Manifest, commit: Option<&str>) -> Result<fetch::Fetched> {
         let source = fetch::source(&self.cache, &m.source, commit).await?;
+        fetch::extra(&self.cache, &m.extra_sources).await?;
         let files = self.get(id).map(|b| b.files).unwrap_or_default();
         fetch::check_signature(&self.cache, &m.source, &source.path, &files).await?;
         Ok(source)
@@ -624,7 +651,7 @@ impl Builds {
             manifest: Arc::new(b.parsed()?),
             overrides: Default::default(),
             files: Default::default(),
-            own: Arc::new(self.own_packages(t, &b.package)),
+            own: Arc::new(self.own_packages(t, &b.package, &[])),
             previous: Default::default(),
             target: t.clone(),
             source: PathBuf::new(),

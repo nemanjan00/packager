@@ -28,6 +28,9 @@ pub struct Manifest {
     pub license: String,
     pub maintainer: String,
     pub source: Source,
+    /// More downloads the build needs, such as libraries that upstream fetches while building.
+    #[serde(default)]
+    pub extra_sources: Vec<ExtraSource>,
     #[serde(default)]
     pub update: UpdateSource,
     #[serde(default)]
@@ -92,6 +95,18 @@ pub struct Source {
     /// Build and publish by itself whenever the branch has moved.
     #[serde(default)]
     pub nightly: bool,
+}
+
+/// The build finds it at $SOURCES/<name>.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraSource {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    /// An archive becomes a directory, without its top level. False keeps the file as it is.
+    #[serde(default = "yes")]
+    pub unpack: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -456,6 +471,12 @@ impl Manifest {
             );
             let git_only = m.source.branch.is_some() || m.source.commit.is_some() || m.source.nightly;
             check(!git_only, "branch, commit and nightly are only for git sources".into());
+        }
+        for (i, s) in m.extra_sources.iter().enumerate() {
+            check(FILE.is_match(&s.name), format!("extra_sources: bad name {:?}", s.name));
+            check(m.extra_sources[..i].iter().all(|o| o.name != s.name), format!("extra_sources: {} is there twice", s.name));
+            check(s.url.starts_with("https://"), format!("extra_sources: {}: url must be an https URL", s.name));
+            check(SHA256.is_match(&s.sha256), format!("extra_sources: {}: sha256 must be 64 hex digits", s.name));
         }
         if let Some(b) = &m.bundle {
             check(b.command.as_deref().is_none_or(|c| FILE.is_match(c)), "bundle.command must be the name of a program".into());

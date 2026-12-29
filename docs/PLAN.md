@@ -52,6 +52,17 @@ Security review of 2026-12-29, all fixed:
 - Automatic updates wait three days; upstream signatures can be required.
 - Memory and process limits per container; apt metadata expires.
 
+Imports (`src/pkgbuild.rs`): a mechanical translation of .SRCINFO and the PKGBUILD, then the agent.
+Dependencies are translated by what the Arch package contains (`capabilities` in builders.yaml).
+Given only the name dsd-neo, the agent noticed that no distro has mbelib-neo, had it imported by a
+second agent (`import_dependency`), and built on it before either was published. Both were
+published with one click for 7 releases, install with apt, dnf and pacman, and decode a real P25
+recording on Debian 13, Fedora 45 and Arch. It took 40 minutes and 4.5 million tokens.
+`extra_sources` exists because of it: upstream downloads pinned libraries while building.
+
+The service does not build for emulated CPUs unless `PACKAGER_EMULATE` is set (owner's decision:
+too slow). Published ARM packages stay in the repositories, but are not updated.
+
 ## Ideas, not started
 - Vendoring for Go, Rust and others: a step that downloads the dependencies named in the
   project's lock file, with their hashes, before the offline build. Likely the first wall when
