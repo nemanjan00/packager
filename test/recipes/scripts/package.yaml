@@ -1,0 +1,31 @@
+# Shell scripts whose commands have to be found: nothing under runtime names them.
+#   packager build test/recipes/scripts/package.yaml
+name: scripts
+version: "1.0"
+release: 1
+summary: Checks that the commands of shell scripts become dependencies
+license: MIT
+maintainer: Packager Prototype <packager@localhost>
+source:
+  url: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz
+  sha256: 71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af
+license_files: [COPYING]
+build:
+  system: script
+  script: |
+    cat > tool <<'EOF'
+    #!/bin/sh
+    . /usr/share/scripts-demo/lib.sh
+    case $(uname) in
+      Darwin) sw_vers ;;
+      Plan9) rsync "$1" "$2" ;;
+    esac
+    n=$(echo "6 * $(echo '{"x":7}' | jq .x)" | bc)
+    show "$n"
+    EOF
+    install -Dm755 tool "$DESTDIR/usr/bin/scripts-demo"
+    printf 'show() { echo "answer $1"; }\n' > lib.sh
+    install -Dm644 lib.sh "$DESTDIR/usr/share/scripts-demo/lib.sh"
+test:
+  - test "$(scripts-demo)" = "answer 42"
+  - "! command -v rsync"

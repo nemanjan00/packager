@@ -25,6 +25,11 @@ They pass on all 13 targets (`test/system.sh`), emulated ones included, and beha
 systemd on Debian 13, Fedora 45 and Arch (`test/lifecycle.sh`). QEMU here ignores setuid bits
 (binfmt without the C flag), so tests can skip such checks with `$EMULATED`.
 
+Commands of shell scripts (`src/shell.rs`): a real parser in a child process, because scripts are
+untrusted. What always runs is required, what runs in some branch is recommended, and functions
+count as their callers do. For `pass`, with nothing listed by hand, that gives practically the
+dependencies Debian maintains by hand; it works on 7 releases (needs `cmd(gpg)`: gnupg on Debian).
+
 Updates (`src/updates.rs`): htop 3.4.1 with two configure flags that upstream has since removed
 was updated to 3.5.3. The plain version bump failed, the agent found the removal in the
 ChangeLog, dropped the flags, and the result was published for 7 releases.

@@ -2,6 +2,7 @@
 # Keys are a distro (debian), release (debian-13) or target (debian-13-arm64). Most specific wins,
 # and distros follow builders.yaml inheritance, so ubuntu also uses debian entries.
 debian:
+  cmd(gpg): gnupg # gpg alone lacks the agent it needs for secret keys
   cmd(bison): bison
   soname(libsystemd.so.0): libsystemd0 # debian-12 also has libelogind0
 arch:

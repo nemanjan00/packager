@@ -52,7 +52,8 @@ See `packages/htop/package.yaml`. Build dependencies are capabilities, not packa
 6. installs the package in a clean image and runs the manifest's tests, then installs it over
    the version that is published now, as an upgrade
 
-Interpreters, Python requirements and Perl modules of installed scripts become dependencies too.
+Interpreters, Python requirements, Perl modules and the commands of shell scripts become
+dependencies too; commands that a script only runs in some branch become recommendations.
 
 Then linked libraries and file lists are compared between targets. A difference fails the
 build, because it usually means a feature silently went missing somewhere.
@@ -173,6 +174,7 @@ way round: which packages use a library, and so have to be rebuilt when it chang
 
     cargo test && cargo clippy
     (cd web && yarn lint && yarn test && yarn watch)       # UI on :5173, API from :8080
+    packager build test/recipes/scripts/package.yaml       # finds what shell scripts need
     packager build test/recipes/sandbox/package.yaml       # packages get no network, anywhere
     test/instead.sh http://127.0.0.1:8080 htop htop-git    # one package replaces another
     test/appimage.sh http://127.0.0.1:8080 htop --version  # on distros it was not built on
@@ -256,16 +258,18 @@ without it every user has to trust a new key.
 
 ## Limits
 
+None of these is about a kind of package: split packages, install scripts, users, services,
+setuid files, dependencies of scripts, 32-bit targets and building on your own packages all work.
+
 - Builds have no network, so Go, Rust and similar projects only build if their release contains
-  the dependencies.
+  the dependencies. Git sources are fetched over https, without submodules.
+- Programs named only while a script runs, such as `$(pick_editor)`, and modules of languages
+  other than Python and Perl have to be listed under `runtime:`. The build log says which names
+  in shell scripts no package has.
+- A package that needs another one from here can only be built once that one is published.
+- Targets exist where the distro publishes images: Arch only for amd64, Fedora not for 32-bit.
+  ARM runs under emulation on an amd64 machine, which is slow.
 - apt refuses repository metadata after two weeks, and the service signs it again every three
   days. dnf and pacman have no such check, so for them an attacker who can change the traffic
   could keep serving an old, still signed state. HTTPS prevents that.
 - The expiry of an upstream signing key is not checked.
-- Git sources are fetched over https only, without submodules.
-- Packages are only made for the distros in `builders.yaml`. The official Arch image is amd64
-  only; Fedora has no 32-bit images.
-- 32-bit ARM and arm64 run under emulation on an amd64 machine, which is slow.
-- Dependencies of scripts are found for `#!` lines, Python metadata and Perl's `use`. Modules of
-  other languages, and commands a shell script calls, have to be listed under `runtime:`.
-- A package that needs another one from here can only be built once that one is published.

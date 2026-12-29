@@ -196,7 +196,8 @@ impl Job {
         }
 
         self.stage("scan");
-        let found = self.scan_scripts(&base, &parts).await?;
+        let mut found = self.scan_scripts(&base, &parts).await?;
+        let optional = self.scan_shell(&base, &parts, &mut found).await?;
         let wants: Vec<Vec<String>> = found.iter().flatten().map(|c| vec![c.clone()]).collect();
         let offered: Vec<BTreeSet<String>> = parts.iter().map(|p| contents::provides(&p.entries)).collect();
         let wants: Vec<Vec<String>> = wants.into_iter().filter(|w| !offered.iter().any(|o| o.contains(&w[0]))).collect();
@@ -206,6 +207,7 @@ impl Job {
             .context("dependencies of installed scripts; list ones that are not needed under runtime: ignore")?;
         names.extend(more);
         own.extend(more_own);
+        names.extend(optional.iter().flatten().map(|(c, p)| (c.clone(), p.clone())));
         // Libraries come in through devel packages, so everything of ours that is installed counts.
         own = closure(&self.own, &own).into_iter().map(|p| p.name.clone()).collect();
         let mut needs = Vec::new();
@@ -223,7 +225,12 @@ impl Job {
                 push_new(&mut requires, t.builder.exact.replace("{name}", s).replace("{version}", &version));
             }
             let runtime = part.sub.map_or(&m.runtime, |s| &s.runtime);
-            let recommends = relations(&runtime.recommends, &names);
+            let mut recommends = relations(&runtime.recommends, &names);
+            for p in optional[i].values().filter(|p| !requires.contains(p)) {
+                if !recommends.iter().any(|(n, _)| n == p) {
+                    recommends.push((p.clone(), "used by some scripts".into()));
+                }
+            }
             let suggests = relations(&runtime.suggests, &names);
             let mut image = base.clone();
             if t.builder.bundle {
@@ -379,6 +386,93 @@ impl Job {
             out.push(caps);
         }
         Ok(out)
+    }
+
+    /// Commands that shell scripts run. Those that always run are added to `found`; the others
+    /// are returned with their packages, per part. A script can name commands of other
+    /// systems, so what this distro does not have is only mentioned in the log.
+    async fn scan_shell(
+        &self,
+        base: &str,
+        parts: &[Part<'_>],
+        found: &mut [BTreeSet<String>],
+    ) -> Result<Vec<BTreeMap<String, String>>> {
+        let note = |text: String| self.docker.log.write(format!("{text}\n").as_bytes());
+        let mut scripts = Vec::new();
+        let mut functions = BTreeSet::new();
+        for (i, part) in parts.iter().enumerate() {
+            for e in &part.entries {
+                let runs = matches!(e.interpreter.as_deref(), Some("sh" | "bash" | "dash" | "ksh"));
+                let sourced =
+                    e.interpreter.is_none() && e.link.is_none() && (e.path.ends_with(".sh") || e.path.ends_with(".bash"));
+                if !(runs || sourced) || e.path.starts_with("/usr/share/doc/") {
+                    continue;
+                }
+                let text = std::fs::read(self.stage_dir().join(e.path.trim_start_matches('/')))?;
+                match crate::shell::scan(&text).await {
+                    Ok(c) => {
+                        functions.extend(c.functions.iter().cloned());
+                        scripts.push((i, e.path.clone(), c));
+                    }
+                    Err(e2) => note(format!("{}: {e2:#}; list the commands it needs under runtime", e.path)),
+                }
+            }
+        }
+        // What the recipe says about a command counts more than what the script looks like.
+        let runtimes = std::iter::once(&self.manifest.runtime).chain(self.manifest.packages.iter().map(|p| &p.runtime));
+        let mut settled: BTreeSet<String> = BTreeSet::new();
+        for r in runtimes {
+            settled.extend(r.ignore.iter().cloned());
+            settled.extend(r.all().flat_map(|d| d.needs.iter().cloned()));
+        }
+        for p in parts {
+            settled.extend(contents::provides(&p.entries).into_iter().filter(|c| c.starts_with("cmd(")));
+        }
+        let mut wanted: BTreeMap<String, Vec<(usize, bool, String)>> = BTreeMap::new();
+        for (i, path, c) in &scripts {
+            for (name, always) in c.external(&functions) {
+                let cap = format!("cmd({name})");
+                if !settled.contains(&cap) && Capability::parse(&cap).is_ok() {
+                    wanted.entry(cap).or_default().push((*i, always, path.clone()));
+                }
+            }
+        }
+        let mut optional = vec![BTreeMap::new(); parts.len()];
+        let ask: Vec<String> = wanted
+            .keys()
+            .filter(|c| Capability::parse(c).is_ok_and(|c| self.target.lookup(&self.overrides, &c).is_none()))
+            .cloned()
+            .collect();
+        let have = if ask.is_empty() { BTreeMap::new() } else { find_packages(&self.docker, &self.target, base, ask).await? };
+        for (cap, uses) in wanted {
+            let paths: BTreeSet<&str> = uses.iter().map(|(_, _, p)| p.as_str()).collect();
+            let paths = paths.into_iter().collect::<Vec<_>>().join(", ");
+            let known = Capability::parse(&cap)?;
+            let one = match (self.target.lookup(&self.overrides, &known), have.get(&cap).map(Vec::as_slice)) {
+                (Some(p), _) => Some(p.to_string()),
+                (None, Some([p])) => Some(p.clone()),
+                (None, None) if !self.own.iter().any(|p| p.provides.contains(&cap)) => {
+                    note(format!("{paths}: no package here has {cap}, so it is not a dependency"));
+                    continue;
+                }
+                _ => None,
+            };
+            if self.target.builder.bundle {
+                note(format!("{paths}: {cap} has to be there on the machine"));
+                continue;
+            }
+            for (i, always, _) in uses {
+                match &one {
+                    _ if always => drop(found[i].insert(cap.clone())),
+                    Some(p) => drop(optional[i].insert(cap.clone(), p.clone())),
+                    None => note(format!("{paths}: {cap} is optional and several packages have it; list one under runtime")),
+                }
+            }
+        }
+        for (o, f) in optional.iter_mut().zip(found) {
+            o.retain(|c, _| !f.contains(c));
+        }
+        Ok(optional)
     }
 
     #[allow(clippy::too_many_arguments)]

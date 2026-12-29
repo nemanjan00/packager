@@ -14,6 +14,7 @@ mod mcp;
 mod pages;
 mod repo;
 mod server;
+mod shell;
 mod sign;
 mod store;
 mod target;
@@ -50,6 +51,9 @@ enum Command {
     Serve(ServeArgs),
     /// List all known targets
     Targets,
+    /// Print the commands of the shell script on stdin
+    #[command(hide = true)]
+    ShellCommands,
 }
 
 #[derive(Args)]
@@ -122,6 +126,7 @@ async fn main() -> Result<()> {
     let targets = load_builders(&text)?;
     match cli.command {
         Command::Targets => targets.iter().for_each(|t| println!("{}", t.id)),
+        Command::ShellCommands => shell::main()?,
         Command::Build(a) => build(a, &targets).await?,
         Command::Serve(a) => serve(a, targets).await?,
     }
