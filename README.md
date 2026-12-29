@@ -173,6 +173,9 @@ way round: which packages use a library, and so have to be rebuilt when it chang
 
     cargo test && cargo clippy
     (cd web && yarn lint && yarn test && yarn watch)       # UI on :5173, API from :8080
+    packager build test/recipes/sandbox/package.yaml       # packages get no network, anywhere
+    test/instead.sh http://127.0.0.1:8080 htop htop-git    # one package replaces another
+    test/appimage.sh http://127.0.0.1:8080 htop --version  # on distros it was not built on
     test/repos.sh http://127.0.0.1:8080 htop               # installs with apt, dnf and pacman,
                                                            # and checks tampering is refused
     TOKEN=... test/system.sh http://127.0.0.1:8080 debian-13-amd64 fedora-45-amd64 arch-amd64
@@ -185,13 +188,34 @@ The two system tests publish demo packages, so run them on a service made for te
 The UI uses [qrp](https://github.com/nemanjan00/qrp) and
 [qrp-shadcdn](https://github.com/nemanjan00/qrp-shadcdn).
 
+## AppImage
+
+`bundle: {}` in a recipe also makes an AppImage: one file that runs on any distro with glibc
+2.35 or newer. The libraries go inside, also those the recipe recommends because the program
+loads them with `dlopen()`. What has to match the host stays outside: glibc, libstdc++,
+graphics drivers, X11, sound and fonts. `command:` names the program to start if it is not
+called like the package.
+
+It is for programs. Services, users and setuid files need a real package, and a program that
+looks for its files in a fixed place such as `/usr/share/x` does not find them in an AppImage.
+
 ## Updates
 
 Once a day the service looks for new upstream versions. GitHub sources work by themselves;
 others name a page and a pattern under `update:`. One click on **Update** moves the recipe to
 the new version and builds it, also as an upgrade of what is published. If that passes, it is
 saved and published. If it breaks, the agent gets the logs, reads what changed upstream and
-repairs the recipe, and it is published once everything passes.
+repairs the recipe. If it had to change anything risky, such as build steps, tests, scripts or
+the source, it stops there: you see what changed, and **Apply and publish** finishes the job.
+The same goes for every change it makes to a recipe with `nightly: true`.
+
+If upstream signs its releases, name the signature and the key, a file next to the recipe:
+
+    source:
+      url: https://ftp.gnu.org/gnu/hello/hello-2.12.1.tar.gz
+      sha256: ...
+      signature: https://ftp.gnu.org/gnu/hello/hello-2.12.1.tar.gz.sig
+      signed_by: gnu-keyring.gpg
 
 Recipes can also follow development, like the AUR's `-git` packages:
 
@@ -202,7 +226,8 @@ Recipes can also follow development, like the AUR's `-git` packages:
 Every target of a build uses the same commit. With `nightly: true` the service builds and
 publishes by itself whenever the branch has moved, without the agent.
 
-`PACKAGER_AUTO_UPDATE=true` starts updates without the click. The agent then works unattended,
+`PACKAGER_AUTO_UPDATE=true` starts updates without the click, three days after a version was
+first seen (`PACKAGER_UPDATE_DELAY_DAYS`), so that a hijacked release can be noticed. The agent then works unattended,
 which not every LLM plan allows; Kimi's coding plan does not.
 
 ## MCP
@@ -231,6 +256,12 @@ without it every user has to trust a new key.
 
 ## Limits
 
+- Builds have no network, so Go, Rust and similar projects only build if their release contains
+  the dependencies.
+- apt refuses repository metadata after two weeks, and the service signs it again every three
+  days. dnf and pacman have no such check, so for them an attacker who can change the traffic
+  could keep serving an old, still signed state. HTTPS prevents that.
+- The expiry of an upstream signing key is not checked.
 - Git sources are fetched over https only, without submodules.
 - Packages are only made for the distros in `builders.yaml`. The official Arch image is amd64
   only; Fedora has no 32-bit images.

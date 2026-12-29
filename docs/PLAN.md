@@ -33,7 +33,24 @@ Git sources (`src/vcs.rs`), like `-git` in the AUR: htop-git was published for 7
 replaces htop from the signed repositories (`test/instead.sh`), and a nightly build started by
 itself when the branch was ahead of what was published.
 
+MCP (`src/mcp.rs`): the official SDK client packaged and published `tree` with it.
+
+AppImage (`appimage` in builders.yaml): built on Ubuntu 22.04; htop runs on Debian, Ubuntu,
+Fedora, Arch and openSUSE (`test/appimage.sh`).
+
+Security review of 2026-12-29, all fixed:
+- Installing and testing a package runs its code as root, so it happens without a network. A
+  first container downloads the dependencies (`download` in builders.yaml) and is kept as an
+  image; everything after runs offline. `test/recipes/sandbox` tries to get out.
+- The agent cannot save what would be published unseen: `Session::held` compares with what a
+  person last accepted, or with the plain version bump.
+- Automatic updates wait three days; upstream signatures can be required.
+- Memory and process limits per container; apt metadata expires.
+
 ## Ideas, not started
+- Vendoring for Go, Rust and others: a step that downloads the dependencies named in the
+  project's lock file, with their hashes, before the offline build. Likely the first wall when
+  importing more packages.
 - Submodules for git sources.
 - Import 20 varied packages and count how many need a person: the number that decides whether
   this is a product.

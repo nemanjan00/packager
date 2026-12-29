@@ -95,10 +95,11 @@ fn generate() -> Result<String> {
 /// Checks a detached signature, armored or not, against the keys in a file.
 pub fn verify(keys: &[u8], signature: &[u8], content: &[u8]) -> Result<()> {
     let armored = |b: &[u8]| b.trim_ascii_start().starts_with(b"-----BEGIN");
+    // Keyrings of big projects also hold keys too old to be read; those just do not count.
     let keys: Vec<SignedPublicKey> = if armored(keys) {
-        SignedPublicKey::from_armor_many(keys)?.0.collect::<Result<_, _>>()?
+        SignedPublicKey::from_armor_many(keys)?.0.flatten().collect()
     } else {
-        SignedPublicKey::from_bytes_many(keys)?.collect::<Result<_, _>>()?
+        SignedPublicKey::from_bytes_many(keys)?.flatten().collect()
     };
     let signatures: Vec<DetachedSignature> = if armored(signature) {
         DetachedSignature::from_armor_many(signature)?.0.collect::<Result<_, _>>()?
