@@ -73,7 +73,7 @@ const Update = (name, data) => {
 	return when(() => data.data.newer, (newer) => el("div", { class: "flex items-center gap-4 rounded-lg border border-link/40 bg-tint px-3 py-2.5" },
 		el("div", { class: "min-w-0" },
 			el("p", { class: "font-medium" }, /^[0-9a-f]{7}$/.test(newer) ? "The branch moved to " + newer : "Version " + newer + " is out"),
-			el("p", { class: "text-fg-secondary" }, "It is built and tested as an upgrade first. If it breaks, the agent repairs the recipe. Then it is published.")),
+			el("p", { class: "text-fg-secondary" }, "It is built and tested as an upgrade first. If that passes, it is published. If not, the agent repairs the recipe and you approve its changes.")),
 		Button({ size: "sm", class: "ml-auto shrink-0", disabled: () => view.busy, onclick: start }, Icons.ArrowUpRight(), "Update")));
 };
 

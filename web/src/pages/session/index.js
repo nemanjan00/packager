@@ -7,6 +7,7 @@ import { DiffView } from "@/components/diff-view/index.js";
 import { Icons } from "@/components/icons/index.js";
 import { Column, Heading, Loaded, Page, live } from "@/components/page/index.js";
 import { Note, Properties, Property } from "@/components/properties/index.js";
+import { Prose } from "@/components/prose/index.js";
 import { StatusLabel } from "@/components/status-icon/index.js";
 import { decodeText } from "@/utils/base64/index.js";
 import { showError } from "@/utils/errors/index.js";
@@ -70,13 +71,16 @@ const Composer = (id, data) => {
 		Button({ type: "submit", size: "sm", disabled: () => !waiting() || form.busy || !form.text.trim() }, "Send"));
 };
 
+const Risks = (risks) => el("ul", { class: "list-disc pl-4" }, ...risks.map((risk) => el("li", {}, risk)));
+
+/** What a person has to know before anything else on the page, also on a phone. */
+const Attention = (data) => el("div", { class: "flex flex-col gap-2 empty:hidden" },
+	when(() => data.data.session.needs_human, (text) => Note({ tone: "warning", title: "Needs your decision" }, Prose(text))),
+	when(() => data.data.risks.join("\n"), (risks) => Note({ tone: "warning", title: "Look at these closely" }, Risks(risks.split("\n")))));
+
 const Panel = (data) => {
 	const session = () => data.data.session;
 	return el("div", { class: "divide-y" },
-		el("div", { class: "flex flex-col gap-2 p-3 empty:hidden" },
-			when(() => session().needs_human, (text) => Note({ tone: "warning", title: "Needs your decision" }, text)),
-			when(() => data.data.risks.join("\n"), (risks) => Note({ tone: "warning", title: "Look at these closely" },
-				el("ul", { class: "list-disc pl-4" }, ...risks.split("\n").map((risk) => el("li", {}, risk)))))),
 		Properties("Session",
 			Property("Status", StatusLabel(() => session().status)),
 			Property("Package", el("a", { class: "text-link hover:underline", href: "/admin/packages/" + session().package }, session().package)),
@@ -106,19 +110,34 @@ export const SessionPage = (id) => {
 	const discard = () => confirmDialog({
 		title: "Discard this draft?", description: "The package keeps its current recipe.", confirmText: "Discard", destructive: true
 	}).then((yes) => yes ? act("discard", "Discarded") : null);
+	const apply = () => {
+		const risks = data.data.risks;
+		const publishes = session().publish;
+		return confirmDialog({
+			title: publishes ? "Apply and publish this draft?" : "Apply this draft?",
+			description: el("span", { class: "flex flex-col gap-2 text-left" },
+				el("span", {}, publishes
+					? "It becomes the recipe, and is published if every target passes."
+					: "It becomes the package's recipe. Nothing is published until you build it."),
+				risks.length ? el("span", { class: "font-medium text-foreground" }, "Look at these closely") : null,
+				...risks.map((risk) => el("span", {}, "• " + risk))),
+			confirmText: publishes ? "Apply and publish" : "Apply"
+		}).then((yes) => yes ? act("apply", "Draft applied") : null);
+	};
 	return Page({
 		icon: Icons.Sparkles,
 		crumbs: [{ label: "Tuning", href: "/admin/tuning" }, { label: () => data.data ? session().package : "Session" }],
 		actions: [
 			when(() => is("running"), () => Button({ size: "sm", variant: "outline", onclick: () => act("stop", "Stopping") }, Icons.Square(), "Stop")),
 			when(() => is("review"), () => Button({ size: "sm", variant: "ghost", onclick: discard }, "Discard")),
-			when(() => is("review") && changed(), () => Button({ size: "sm", onclick: () => act("apply", "Draft applied") }, Icons.Check(), "Apply draft")),
+			when(() => is("review") && changed(), () => Button({ size: "sm", onclick: apply }, Icons.Check(), () => session().publish ? "Apply and publish" : "Apply draft")),
 			when(() => is("applied"), () => Button({ size: "sm", as: "a", href: "/admin/packages/" + session().package }, "Open package"))
 		],
 		panel: when(() => Boolean(data.data), () => Panel(data))
 	}, Loaded(data, () => Column(
 		Heading({ title: KINDS[session().kind] + " " + session().package, subtitle: () => session().goal }),
-		when(() => session().summary, (text) => Note({ tone: "info", title: "Summary" }, el("p", { class: "whitespace-pre-wrap" }, text))),
+		Attention(data),
+		when(() => session().summary, (text) => Note({ tone: "info", title: "Summary" }, Prose(text))),
 		Tabs({ defaultValue: "activity" },
 			TabsList({ variant: "line", class: "w-full justify-start border-b" },
 				TabsTrigger({ value: "activity", class: "flex-none" }, "Activity"), TabsTrigger({ value: "changes", class: "flex-none" }, "Changes")),

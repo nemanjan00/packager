@@ -21,9 +21,9 @@ try() {
 	case $release in
 		arch)
 			image=archlinux:latest config=/etc/pacman.conf
-			prepare='pacman-key --init; pacman -Sy --noconfirm'
+			prepare='pacman-key --init; pacman -Syu --noconfirm'
 			origin="LC_ALL=C pacman -Qi $package | grep ^Packager"
-			forget='rm -f /var/lib/pacman/sync/packager*' refresh='pacman -Sy' ;;
+			forget='rm -f /var/lib/pacman/sync/packager*' refresh='pacman -Sy' ;; # only to read the metadata
 		fedora-*)
 			image=${release/-/:} config=/etc/yum.repos.d/packager.repo prepare=true
 			origin="rpm -q --qf '%{packager}\n' $package"

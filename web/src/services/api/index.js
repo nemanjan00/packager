@@ -39,6 +39,8 @@ const api = {
 
 	updatePackage: (name) => client.post(path("packages", name, "update"), {}),
 	checkUpdates: () => client.post("/updates/check", {}),
+	/** What publishing would change for users: versions per target, and risky recipe changes. */
+	getReview: (name, build) => client.get(path("packages", name, "review") + (build ? "?build=" + encodeURIComponent(build) : "")),
 	getHistory: (name) => client.get(path("packages", name, "history")),
 	getCommit: (id) => client.get(path("commits", id)),
 	/** @param {string} content base64 */

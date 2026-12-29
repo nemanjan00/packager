@@ -1,4 +1,4 @@
-import { el, navigate, state } from "@nemanjan00/qrp";
+import { el, navigate, state, when } from "@nemanjan00/qrp";
 import { resource } from "@nemanjan00/qrp/resource";
 import {
 	Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, Label
@@ -6,6 +6,7 @@ import {
 import api from "@/services/api/index.js";
 import { Icons } from "@/components/icons/index.js";
 import { Loaded } from "@/components/page/index.js";
+import { PublishReview } from "@/components/publish-review/index.js";
 import { TargetPicker } from "@/components/target-picker/index.js";
 import { showError } from "@/utils/errors/index.js";
 
@@ -32,6 +33,10 @@ const Form = (name, view) => {
 	};
 	return el("div", { class: "flex min-w-0 flex-col gap-4" },
 		Loaded(targets, () => TargetPicker(() => targets.data, choice)),
+		when(() => choice.publish, () => {
+			const review = resource(() => api.getReview(name));
+			return Loaded(review, () => PublishReview(review.data));
+		}),
 		DialogFooter({ class: "items-center sm:justify-between" },
 			el("div", { class: "flex items-center gap-2" },
 				Checkbox({ id: "publish", checked: [choice, "publish"] }), Label({ for: "publish", class: "font-normal" }, "Publish if everything passes")),

@@ -462,8 +462,8 @@ pacman:
     curl -fsSL {url}/key.asc | sudo pacman-key --add -
     sudo pacman-key --lsign-key {fingerprint}
     printf '\n[packager]\nSigLevel = Required\nServer = {url}/repo/{release}/$arch\n' | sudo tee -a /etc/pacman.conf > /dev/null
-    sudo pacman -Sy
-  setup_install: sudo pacman -S packager/{package}
+  # Never -Sy alone: Arch does not support upgrading only a part of the system.
+  setup_install: sudo pacman -Syu packager/{package}
   exact: "{name}={version}"
   minimum: "{name}>={version}"
   python_abi: ["python>={v}", "python<{next}"]

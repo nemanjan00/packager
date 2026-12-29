@@ -6,6 +6,7 @@ import { Icons } from "@/components/icons/index.js";
 import { LogViewer } from "@/components/log-viewer/index.js";
 import { Loaded, Page, live } from "@/components/page/index.js";
 import { Chip, Note, Properties, Property } from "@/components/properties/index.js";
+import { PublishReview } from "@/components/publish-review/index.js";
 import { StageBar } from "@/components/stage-bar/index.js";
 import { StatusIcon, StatusLabel, buildState } from "@/components/status-icon/index.js";
 import { span } from "@/utils/ago/index.js";
@@ -57,9 +58,9 @@ const Actions = (id, data) => {
 		});
 	};
 	const open = (build) => navigate("/admin/builds/" + build.id);
-	const publish = act(() => confirmDialog({
-		title: "Publish this build?", description: "Its packages go into the public repositories.", confirmText: "Publish"
-	}).then((yes) => yes ? api.publishBuild(id).then(() => toast.success("Published")) : null));
+	const publish = act(() => api.getReview(data.data.package, id).then((review) => confirmDialog({
+		title: "Publish " + data.data.package + " " + data.data.version + "?", description: PublishReview(review), confirmText: "Publish"
+	})).then((yes) => yes ? api.publishBuild(id).then(() => toast.success("Published")) : null));
 	const tune = act(() => api.startSession({ kind: "tune", package: data.data.package, build: id })
 		.then((session) => navigate("/admin/tuning/" + session.id)));
 	const is = (...statuses) => Boolean(data.data) && statuses.includes(data.data.status);

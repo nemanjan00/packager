@@ -21,7 +21,7 @@
 	--secondary: #f5f5fd;
 	--secondary-foreground: #23253a;
 	--muted: #f1f1fb;
-	--muted-foreground: #6b6d94;
+	--muted-foreground: #5a5c82;
 	--accent: #ebebf8;
 	--accent-foreground: #23253a;
 	--destructive: #eb5757;
@@ -37,18 +37,18 @@
 	--sidebar-border: #e5e5f3;
 	--sidebar-ring: #6e6af2;
 	--fg-secondary: #363958;
-	--fg-tertiary: #6b6d94;
-	--fg-quaternary: #8a8cb0;
+	--fg-tertiary: #5a5c82;
+	--fg-quaternary: #66688f;
 	--level-1: #f8f8fe;
 	--level-2: #f3f3fc;
 	--level-3: #eeeefa;
 	--tint: #efeeff;
 	--link: #5b57ee;
-	--state-running: #a87f00;
+	--state-running: #856400;
 	--state-waiting: #2f7fd1;
-	--state-warning: #c9551b;
-	--state-passed: #1fae6e;
-	--state-failed: #eb5757;
+	--state-warning: #b0460f;
+	--state-passed: #12805a;
+	--state-failed: #c73636;
 }
 
 .dark {
@@ -80,7 +80,7 @@
 	--sidebar-ring: #7c78ff;
 	--fg-secondary: #cfd1f0;
 	--fg-tertiary: #9b9ecb;
-	--fg-quaternary: #6f72a8;
+	--fg-quaternary: #8688bf;
 	--level-1: #11132e;
 	--level-2: #161838;
 	--level-3: #1b1d44;
@@ -177,20 +177,24 @@
 	.log {
 		counter-reset: line;
 	}
-	.log > div {
+	/* Chunks that are off screen cost no layout. That also scopes their counters, so the
+	   first line of each chunk sets its number. */
+	.log-chunk {
+		content-visibility: auto;
+	}
+	.log-line {
 		counter-increment: line;
 		padding-left: 3.75rem;
 		position: relative;
 		white-space: pre;
 	}
-	.log > div::before {
+	.log-line::before {
 		content: counter(line);
 		position: absolute;
 		left: 0;
 		width: 2.75rem;
 		text-align: right;
 		color: var(--fg-quaternary);
-		opacity: 0.7;
 		user-select: none;
 	}
 }

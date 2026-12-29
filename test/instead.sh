@@ -13,8 +13,8 @@ try() {
 	local release=$1 image prepare first second gone provided
 	case $release in
 		arch)
-			image=archlinux:latest prepare='pacman-key --init; pacman -Sy --noconfirm'
-			first="pacman -S packager/$old" second="pacman -S packager/$new"
+			image=archlinux:latest prepare='pacman-key --init; pacman -Syu --noconfirm'
+			first="pacman -Syu packager/$old" second="pacman -Syu packager/$new"
 			gone="! pacman -Qq | grep -qx $old" provided="pacman -T $old" ;;
 		fedora-*)
 			image=${release/-/:} prepare=true

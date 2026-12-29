@@ -36,7 +36,7 @@ install() {
 	case $1 in
 		debian-*) on "$1" "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y /root/$2/*.deb" ;;
 		fedora-*) on "$1" "dnf install -y /root/$2/*.rpm" ;;
-		arch-*) on "$1" "pacman -Sy --noconfirm; pacman -U --noconfirm /root/$2/*.zst" ;;
+		arch-*) on "$1" "pacman -Syu --noconfirm; pacman -U --noconfirm /root/$2/*.zst" ;;
 	esac
 }
 remove() {

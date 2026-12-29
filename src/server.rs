@@ -30,7 +30,7 @@ use crate::mcp;
 use crate::pages;
 use crate::repo::{Published, Repo};
 use crate::sign::Signer;
-use crate::store::{Conflict, Store};
+use crate::store::{Conflict, Recipe, Store};
 use crate::target::{Target, native_arch, prefer_native, select};
 use crate::updates::{Found, Move, Updates};
 use crate::util::{push_new, sha256};
@@ -141,6 +141,7 @@ pub fn api(app: Arc<App>) -> Router<Arc<App>> {
         .route("/packages/{name}/files/{file}", axum::routing::put(save_file).delete(delete_file))
         .route("/packages/{name}/update", post(update_package))
         .route("/updates/check", post(check_updates))
+        .route("/packages/{name}/review", get(review))
         .route("/packages/{name}/history", get(history))
         .route("/commits/{id}", get(commit))
         .route("/overrides", get(overrides).put(save_overrides))
@@ -344,6 +345,46 @@ async fn update_package(State(app): S, Path(name): Path<String>) -> Api {
 async fn check_updates(State(app): S) -> Api {
     app.look_for_updates().await?;
     ok()
+}
+
+/// What publishing a build, or else the saved recipe, would change for users.
+async fn review(State(app): S, Path(name): Path<String>, Query(q): Query<BTreeMap<String, String>>) -> Api {
+    let build = match q.get("build") {
+        Some(id) => Some(app.builds.get(id).filter(|b| b.package == name).ok_or_else(|| not_found("build"))?),
+        None => None,
+    };
+    let recipe = build.as_ref().map_or_else(|| app.store.recipe(&name), |b| Ok(b.recipe()))?;
+    let m = Manifest::parse(&recipe.manifest)?;
+    let published: Vec<Published> = app.repo.list().into_values().flatten().filter(|p| p.package == name).collect();
+    let before = published.iter().max_by_key(|p| p.published_at).and_then(|p| app.builds.get(&p.build));
+    let risks = match (&before, published.is_empty()) {
+        (Some(b), _) => risks(&b.recipe(), &recipe),
+        (None, true) => risks(&Recipe::default(), &recipe),
+        (None, false) => vec!["The build that is published now was deleted, so the recipes cannot be compared".into()],
+    };
+    let version = |v: &str, release: u32, rebuild: u32| match rebuild {
+        0 => format!("{v}-{release}"),
+        n => format!("{v}-{release}, rebuild {n}"),
+    };
+    let targets: Vec<Value> = app
+        .targets
+        .iter()
+        .filter(|t| t.takes(&m))
+        .filter_map(|t| {
+            let now = published.iter().find(|p| p.target == t.id);
+            let to = match &build {
+                Some(b) => b.targets.iter().find(|s| s.id == t.id).map(|s| version(&b.version, m.release, s.rebuild)),
+                None if m.version.is_empty() => Some("newest commit".into()),
+                None => Some(version(&m.version, m.release, app.repo.next_rebuild(t, &m))),
+            };
+            // Without a build the targets are not chosen yet, so only those that have the package.
+            if to.is_none() || build.is_none() && now.is_none() {
+                return None;
+            }
+            Some(json!({"id": t.id, "from": now.map(|p| version(&p.version, p.release, p.rebuild)), "to": to}))
+        })
+        .collect();
+    Ok(Json(json!({"published": !published.is_empty(), "targets": targets, "risks": risks})))
 }
 
 async fn history(State(app): S, Path(name): Path<String>) -> Api {
@@ -564,7 +605,8 @@ async fn start_session(State(app): S, Json(q): Json<StartSession>) -> Api {
 
 async fn session(State(app): S, Path(id): Path<String>) -> Api {
     let s = app.harness.get(&id).ok_or_else(|| not_found("session"))?;
-    let risks = risks(&s.original(), &s.draft());
+    // An update starts from the plain version bump, which nobody has to look at.
+    let risks = if s.publish { s.held() } else { risks(&s.original(), &s.draft()) };
     Ok(Json(json!({"session": s, "risks": risks})))
 }
 

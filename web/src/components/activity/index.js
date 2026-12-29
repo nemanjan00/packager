@@ -1,5 +1,6 @@
 import { el, list, state, when } from "@nemanjan00/qrp";
 import { Icons } from "@/components/icons/index.js";
+import { Prose } from "@/components/prose/index.js";
 import { ago } from "@/utils/ago/index.js";
 import { pairEvents } from "@/utils/pair-events/index.js";
 
@@ -16,7 +17,7 @@ const Rail = (icon, ...children) => el("div", { class: "relative flex gap-3 py-1
 
 const Speech = (step, who, icon, box) => Rail(icon,
 	el("div", { class: "flex h-5 items-center gap-2 text-xs text-fg-tertiary" }, who, el("span", { class: "ml-auto text-fg-quaternary" }, ago(step.time))),
-	el("p", { class: "mt-1 rounded-lg border px-3 py-2 break-words whitespace-pre-wrap " + box }, step.text));
+	el("div", { class: "mt-1 rounded-lg border px-3 py-2 break-words " + box }, Prose(step.text)));
 
 const callState = (step) => {
 	if(step.output === undefined) {
